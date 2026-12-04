@@ -15,7 +15,7 @@ import logging
 import re
 import ssl
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, tzinfo
 from email.message import EmailMessage
 from email.parser import BytesParser
 from email.policy import default as default_policy
@@ -35,7 +35,8 @@ class Mail:
     id: str
     """Message-ID (without its angle brackets), else a digest of the message."""
     sent: date
-    """Day of its ``Date`` header: the reference of relative days (« demain », « mercredi »)."""
+    """Day of its ``Date`` header in Tempo's timezone: the reference of relative days
+    (« demain », « mercredi »)."""
     text: str
     """Subject, body and the text of its ``.docx`` attachments."""
 
@@ -82,20 +83,21 @@ def docx_text(data: bytes) -> str:
 def _attachments(message: EmailMessage) -> list[str]:
     texts: list[str] = []
     for part in message.iter_attachments():
-        name = str(part.get_filename() or "plan.docx")
+        name = str(part.get_filename() or "")
         if part.get_content_type() != DOCX_TYPE and not name.casefold().endswith(".docx"):
             continue
         content = part.get_payload(decode=True)
         try:
-            texts.append(f"Pièce jointe « {name} » :\n{docx_text(bytes(content))}")
+            texts.append(f"Pièce jointe « {name or 'plan.docx'} » :\n{docx_text(bytes(content))}")
         except Exception as exc:  # python-docx raises several types for corrupt files
             logger.warning("unreadable .docx attachment ignored (%s)", type(exc).__name__)
     return texts
 
 
-def read(raw: bytes, sender: str, trusted_authserv_id: str, today: date) -> Mail | None:
+def read(raw: bytes, sender: str, trusted_authserv_id: str, today: date, tz: tzinfo) -> Mail | None:
     """The e-mail ``raw`` if it comes exactly from ``sender`` and the receiving server
-    authenticated it, else None. Without a ``Date`` header, ``today`` is its day."""
+    authenticated it, else None. Its day is that of its ``Date`` header in ``tz`` (Tempo's
+    timezone); without one, ``today``."""
     message = BytesParser(policy=default_policy).parsebytes(raw)
     if not isinstance(message, EmailMessage):
         return None
@@ -111,7 +113,7 @@ def read(raw: bytes, sender: str, trusted_authserv_id: str, today: date) -> Mail
     return Mail(
         str(message.get("Message-ID", "")).strip().strip("<>")
         or hashlib.sha256(raw).hexdigest()[:32],
-        today if dated is None else dated.date(),
+        today if dated is None else dated.astimezone(tz).date(),
         "\n\n".join(parts),
     )
 
@@ -124,6 +126,7 @@ class Mailbox:
         password: str,
         sender: str,
         trusted_authserv_id: str,
+        tz: tzinfo,
         *,
         mailbox: str = "INBOX",
         port: int = 993,
@@ -132,6 +135,7 @@ class Mailbox:
             raise ValueError("the sender must be one plain e-mail address")
         self._host, self._port, self._user, self._password = host, port, user, password
         self._sender, self._authserv, self._mailbox = sender, trusted_authserv_id, mailbox
+        self._tz = tz
 
     def fetch(self, since: date, today: date) -> list[Mail]:
         """The sender's authenticated e-mails received since ``since``, oldest first."""
@@ -157,6 +161,6 @@ class Mailbox:
                 status, parts = imap.uid("FETCH", uid.decode(), "(BODY.PEEK[])")
                 raw = next((p[1] for p in parts if isinstance(p, tuple)), None)
                 if status == "OK" and isinstance(raw, bytes):
-                    mail = read(raw, self._sender, self._authserv, today)
+                    mail = read(raw, self._sender, self._authserv, today, self._tz)
                     mails += [] if mail is None else [mail]
         return mails

@@ -1,17 +1,20 @@
 """Only the coach's authenticated e-mails are read; their ``.docx`` plan becomes text."""
 
 import io
+import logging
 from datetime import date
 from email.message import EmailMessage
 from typing import Any, ClassVar
+from zoneinfo import ZoneInfo
 
 import pytest
 from docx import Document
 
-from coachbox.mail import Mailbox, authenticated, read
+from coachbox.mail import DOCX_TYPE, Mailbox, authenticated, read
 
 COACH, MX = "coach@club.be", "mx.google.com"
 TODAY = date(2026, 11, 20)
+TZ = ZoneInfo("Europe/Brussels")
 PASS = f"{MX}; dkim=pass header.d=club.be; dmarc=pass header.from=club.be"
 
 
@@ -62,13 +65,19 @@ def plan_docx() -> bytes:
     return buffer.getvalue()
 
 
-def message(
-    sender: str = f"Coach <{COACH}>", results: str = PASS, docx: bytes | None = None
-) -> bytes:
+def coach_message(sender: str = f"Coach <{COACH}>", results: str = PASS) -> EmailMessage:
+    """The headers of a coach's e-mail, without its content."""
     m = EmailMessage()
     m["From"], m["To"], m["Subject"] = sender, "me@example.org", "Plan"
     m["Message-ID"], m["Date"] = "<m1@club.be>", "Fri, 20 Nov 2026 19:02:00 +0100"
     m["Authentication-Results"] = results
+    return m
+
+
+def message(
+    sender: str = f"Coach <{COACH}>", results: str = PASS, docx: bytes | None = None
+) -> bytes:
+    m = coach_message(sender, results)
     m.set_content("Bonne semaine !")
     if docx is not None:
         m.add_attachment(docx, maintype="application", subtype="octet-stream", filename="S3.docx")
@@ -76,17 +85,32 @@ def message(
 
 
 def test_only_the_exact_authenticated_sender_is_read() -> None:
-    accepted = read(message(), COACH, MX, date(2026, 1, 1))
+    accepted = read(message(), COACH, MX, date(2026, 1, 1), TZ)
     assert accepted is not None
     assert (accepted.id, accepted.sent) == ("m1@club.be", TODAY)  # day of its Date header
     assert "Objet : Plan" in accepted.text and "Bonne semaine !" in accepted.text
-    assert read(message("coach@club.be.evil"), COACH, MX, TODAY) is None
-    assert read(message("autre@club.be"), COACH, MX, TODAY) is None
-    assert read(message(results=f"{MX}; dmarc=fail"), COACH, MX, TODAY) is None
+    assert read(message("coach@club.be.evil"), COACH, MX, TODAY, TZ) is None
+    assert read(message("autre@club.be"), COACH, MX, TODAY, TZ) is None
+    assert read(message(results=f"{MX}; dmarc=fail"), COACH, MX, TODAY, TZ) is None
+
+
+def test_the_day_of_an_e_mail_is_its_day_in_tempos_timezone() -> None:
+    m = coach_message()
+    m.replace_header("Date", "Sun, 22 Nov 2026 23:30:00 +0000")  # Monday 00:30 in Brussels
+    m.set_content("Demain footing 45'")
+    accepted = read(m.as_bytes(), COACH, MX, TODAY, TZ)
+    assert accepted is not None and accepted.sent == date(2026, 11, 23)
+
+
+def test_an_html_only_e_mail_is_read() -> None:
+    m = coach_message()
+    m.set_content("<p>Mercredi : <b>Sortie 1h30</b></p>", subtype="html")
+    accepted = read(m.as_bytes(), COACH, MX, TODAY, TZ)
+    assert accepted is not None and "<p>Mercredi : <b>Sortie 1h30</b></p>" in accepted.text
 
 
 def test_the_docx_plan_is_read_as_text_with_its_day_columns() -> None:
-    accepted = read(message(docx=plan_docx()), COACH, MX, TODAY)
+    accepted = read(message(docx=plan_docx()), COACH, MX, TODAY, TZ)
     assert accepted is not None
     assert "Pièce jointe « S3.docx » :\nS3 | 23 au 29/11/2026" in accepted.text
     # Empty cells are kept: the fifth column after the label is still Friday.
@@ -99,8 +123,21 @@ def test_the_docx_plan_is_read_as_text_with_its_day_columns() -> None:
 
 
 def test_an_unreadable_docx_is_skipped() -> None:
-    accepted = read(message(docx=b"not a docx"), COACH, MX, TODAY)
+    accepted = read(message(docx=b"not a docx"), COACH, MX, TODAY, TZ)
     assert accepted is not None and "Pièce jointe" not in accepted.text
+
+
+def test_only_docx_attachments_are_read(caplog: pytest.LogCaptureFixture) -> None:
+    m = coach_message()
+    m.set_content("Le plan en pièce jointe")
+    m.add_attachment(b"\x89PNG", maintype="image", subtype="png")  # without a file name
+    maintype, subtype = DOCX_TYPE.split("/")
+    m.add_attachment(plan_docx(), maintype=maintype, subtype=subtype)  # without a file name
+    with caplog.at_level(logging.WARNING):
+        accepted = read(m.as_bytes(), COACH, MX, TODAY, TZ)
+    assert accepted is not None and accepted.text.count("Pièce jointe «") == 1
+    assert "Pièce jointe « plan.docx » :\nS3 | 23 au 29/11/2026" in accepted.text
+    assert caplog.records == []  # the image is not taken for a .docx
 
 
 class FakeImap:
@@ -136,7 +173,7 @@ def test_fetch_searches_only_the_sender_read_only(monkeypatch: pytest.MonkeyPatc
     FakeImap.messages = [message(), message("Coach <coach@club.be.evil>")]
     FakeImap.calls = []
     monkeypatch.setattr("imaplib.IMAP4_SSL", FakeImap)
-    mails = Mailbox("imap.example", "me", "pw", COACH, MX).fetch(date(2026, 11, 6), TODAY)
+    mails = Mailbox("imap.example", "me", "pw", COACH, MX, TZ).fetch(date(2026, 11, 6), TODAY)
     assert [m.id for m in mails] == ["m1@club.be"]
     assert ("select", "INBOX", True) in FakeImap.calls
     assert (

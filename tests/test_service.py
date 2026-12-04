@@ -1,6 +1,7 @@
 """A pass with simulated Gemini answers and a simulated Tempo API: what Tempo receives."""
 
 import json
+import logging
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +11,8 @@ import httpx2
 import pytest
 from google.genai import errors
 
+from coachbox import coach
+from coachbox.coach import Reading
 from coachbox.gemini import Gemini
 from coachbox.mail import Mail
 from coachbox.service import State, run_once
@@ -24,6 +27,7 @@ def session(title: str, day: str | None, **fields: Any) -> dict[str, Any]:
         "kind": "training",
         "title": title,
         "day": day,
+        "week": None,
         "start_time": None,
         "duration_minutes": None,
         "notes": "",
@@ -36,14 +40,17 @@ def answer(*sessions: dict[str, Any], cancelled: tuple[str, ...] = ()) -> str:
 
 
 class Models:
-    """``client.models`` of google-genai: the answers given in turn, the prompts received."""
+    """``client.models`` of google-genai: the answers given in turn, the prompts and
+    configurations received."""
 
     def __init__(self) -> None:
         self.answers: list[str | Exception] = []
         self.prompts: list[str] = []
+        self.configs: list[Any] = []
 
     def generate_content(self, *, model: str, contents: str, config: Any) -> Any:
         self.prompts.append(contents)
+        self.configs.append(config)
         given = self.answers.pop(0)
         if isinstance(given, Exception):
             raise given
@@ -111,18 +118,22 @@ def box(tmp_path: Path) -> Box:
     return Box(tmp_path)
 
 
-def element(ref: str, title: str, day: str, **fields: Any) -> dict[str, Any]:
-    return {
-        "source": "coach",
-        "external_id": ref,
-        "kind": "training",
-        "title": title,
-        "notes": "",
-        "scheduling": "flexible",
-        **WEEK,
-        "suggested_day": day,
-        "after": [],
-    } | fields
+def element(ref: str, title: str, day: str | None, **fields: Any) -> dict[str, Any]:
+    """A training of the week ``WEEK``, suggested on ``day`` (None: no suggested day)."""
+    return (
+        {
+            "source": "coach",
+            "external_id": ref,
+            "kind": "training",
+            "title": title,
+            "notes": "",
+            "scheduling": "flexible",
+            **WEEK,
+            "after": [],
+        }
+        | ({} if day is None else {"suggested_day": day})
+        | fields
+    )
 
 
 def test_sortie_1h30_is_sent_once_with_its_duration_and_day(box: Box) -> None:
@@ -186,9 +197,9 @@ def test_ambiguous_fields_stay_empty(box: Box) -> None:
     box.receive(
         "m1",
         answer(session("Footing", "2026-11-25"), session("Fractionné", None)),
-        text="Mercredi footing 40' + 20', et un fractionné cette semaine",
+        text="Mercredi footing 40' + 20', et un fractionné un de ces jours",
     )
-    # Two possible totals: no duration (to confirm); no clear day: not sent.
+    # Two possible totals: no duration (to confirm); no clear day nor week: not sent.
     assert box.run() == [("create_event", element("m1#1", "Footing", "2026-11-25"))]
 
 
@@ -212,6 +223,96 @@ def test_a_correction_updates_and_a_cancellation_deletes(box: Box) -> None:
     assert '"id": "m1#1"' in box.models.prompts[1]  # the sessions already received
     box.receive("m3", answer(cancelled=("m1#2",)), text="Pas de fractionné vendredi")
     assert box.run() == [("delete_event", {"source": "coach", "external_id": "m1#2"})]
+
+
+def test_a_resent_plan_updates_in_place_without_duplicates(box: Box) -> None:
+    box.receive(
+        "plan",
+        answer(
+            session("Footing", "2026-11-24", duration_minutes=45),
+            session("Test VMA", "2026-11-26"),
+            session("Sortie longue", "2026-11-29", duration_minutes=90),
+        ),
+    )
+    box.run()
+    box.receive(
+        "plan-v2",
+        answer(
+            session("Footing", "2026-11-24", duration_minutes=45, replaces="plan#1"),  # same
+            session("Test VMA", "2026-11-27", replaces="plan#2"),  # moved to Friday
+            cancelled=("plan#3",),  # no longer in the plan of the week
+        ),
+        text="Plan de la semaine, corrigé",
+    )
+    assert box.run() == [
+        ("delete_event", {"source": "coach", "external_id": "plan#3"}),
+        ("create_event", element("plan#2", "Test VMA", "2026-11-27", after=["plan#1"])),
+    ]
+    assert all(f'"id": "plan#{n}"' in box.models.prompts[1] for n in (1, 2, 3))
+    assert list(State.load(box.path).sessions) == ["plan#1", "plan#2"]
+
+
+def test_a_race_is_fixed_at_its_start_else_on_its_day_to_confirm(box: Box) -> None:
+    box.receive(
+        "m1",
+        answer(
+            session("Cross", "2026-11-27", kind="race", duration_minutes=40),
+            session("Corrida", "2026-11-28", kind="race", start_time="18:30"),
+            session("10 km", "2026-11-29", kind="race", start_time="10:00", duration_minutes=45),
+        ),
+    )
+    race = {"source": "coach", "kind": "race", "notes": "", "scheduling": "fixed"}
+    assert box.run() == [
+        # Without its start or its duration: its day, kept to confirm by Tempo.
+        (
+            "create_event",
+            race
+            | {"external_id": "m1#1", "title": "Cross"}
+            | {"window_start": "2026-11-27T00:00", "window_end": "2026-11-28T00:00"},
+        ),
+        (
+            "create_event",
+            race
+            | {"external_id": "m1#2", "title": "Corrida"}
+            | {"window_start": "2026-11-28T00:00", "window_end": "2026-11-29T00:00"},
+        ),
+        (
+            "create_event",
+            race
+            | {"external_id": "m1#3", "title": "10 km"}
+            | {"start": "2026-11-29T10:00", "duration_minutes": 45},
+        ),
+    ]
+
+
+def test_a_training_without_a_day_is_flexible_in_the_week_stated(
+    box: Box, caplog: pytest.LogCaptureFixture
+) -> None:
+    box.receive(
+        "plan",
+        answer(
+            session("Fractionné", None, week="2026-11-26", start_time="18:00"),
+            session("Footing", None, week="2026-11-12"),  # a past week
+            session("Côtes", None),  # no week either
+            session("Cross", None, kind="race", week="2026-11-26"),  # a race needs its day
+        ),
+        text="Semaine du 23/11 : un fractionné à 18h, le jour que tu veux",
+    )
+    with caplog.at_level(logging.WARNING):
+        # No suggested day, hence no suggested time (Tempo takes one only with a day).
+        assert box.run() == [("create_event", element("plan#1", "Fractionné", None))]
+    assert [r.getMessage() for r in caplog.records] == [
+        "coach session without a clear day (or week), not sent: plan"
+    ] * 2
+
+
+def test_gemini_reads_with_the_instruction_and_the_schema(box: Box) -> None:
+    box.receive("m1", answer())
+    box.run()
+    config = box.models.configs[0]
+    assert config.system_instruction == coach.INSTRUCTION
+    assert config.response_mime_type == "application/json"
+    assert config.response_json_schema == Reading.model_json_schema()
 
 
 @pytest.mark.parametrize(
@@ -248,6 +349,20 @@ def test_a_refused_session_is_not_sent_again_nor_followed(box: Box) -> None:
     box.api.refused["m1#1"] = "fenêtre plus courte que la durée"
     assert box.run() == [("create_event", element("m1#2", "Sortie", "2026-11-26"))]
     assert box.run() == []
+
+
+def test_a_refused_removal_is_logged_and_not_sent_again(
+    box: Box, caplog: pytest.LogCaptureFixture
+) -> None:
+    box.receive("m1", answer(session("Footing", "2026-11-25")))
+    box.run()
+    box.api.refused["m1#1"] = "élément terminé"
+    box.receive("m2", answer(cancelled=("m1#1",)))
+    with caplog.at_level(logging.WARNING):
+        assert box.run() == []
+    assert "Tempo refused to remove m1#1: élément terminé" in caplog.text
+    box.api.refused.clear()
+    assert box.run() == [] and State.load(box.path).sent == {}
 
 
 def test_a_session_whose_day_is_past_is_not_sent(box: Box) -> None:

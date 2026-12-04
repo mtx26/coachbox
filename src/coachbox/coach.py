@@ -19,6 +19,8 @@ is null: never guess.
 - day: the date of the session. Relative days (demain, mercredi...) are counted from the \
 e-mail date. In a weekly plan table, the columns after the row label are Monday to Sunday of \
 the week it states.
+- week: only when day is null: a date of the week the session is prescribed for, when the \
+e-mail states that week (« cette semaine », a weekly plan); else null.
 - start_time: a clock time stated for the session (« Footing 18h » -> 18:00).
 - duration_minutes: the total duration of the whole session only (« Sortie 1h30 » -> 90, \
 « 1h15' » -> 75). A clock time is not a duration. The durations of its parts (warm-up « RAC : \
@@ -26,9 +28,11 @@ the week it states.
 added up; two possible totals: null.
 - kind: race for a competition, else training. A rest day (« Repos ») is not a session.
 - title: short, in the coach's words; notes: the prescribed content, verbatim.
-- The sessions already received are listed with their id. When the e-mail changes one, give \
-the whole session as it now stands with replaces = its id; when it cancels one, put its id in \
-cancelled. A new session has replaces = null.
+- The sessions already received are listed with their id. A session already received that \
+the e-mail gives again, changed or not, has replaces = its id (the whole session as it now \
+stands); when the e-mail cancels one, put its id in cancelled. A plan that replaces the one of \
+a week puts in cancelled the sessions of that week it no longer contains. A new session has \
+replaces = null.
 """
 
 
@@ -48,6 +52,9 @@ class Session(BaseModel):
     kind: Literal["training", "race"]
     title: str
     day: date | None = Field(description="Date of the session; null when not clearly stated")
+    week: date | None = Field(
+        description="When day is null: a date of the week stated for the session, else null"
+    )
     start_time: time | None = Field(description="Stated clock time (HH:MM), else null")
     duration_minutes: int | None = Field(
         ge=1, description="Total duration of the session in minutes, else null"
@@ -84,11 +91,13 @@ def monday(day: date) -> date:
 
 
 def element(ref: str, session: Session, day: date, after: list[str]) -> dict[str, Any]:
-    """The ``create_event`` body of the session ``ref`` on ``day``. A training is flexible in
-    its week (Monday to Monday), its day and time are the coach's suggestions, ``after`` the
-    sessions it never precedes; a race is fixed at its start. Times are local to Tempo (no
-    offset: Tempo reads them in its timezone). A field left empty stays absent: without a
-    duration, Tempo keeps the session to confirm."""
+    """The ``create_event`` body of the session ``ref`` on ``day`` (a training without its day:
+    a date of its week). A training is flexible in its week (Monday to Monday), its day and time
+    are the coach's suggestions (none without its day), ``after`` the sessions it never
+    precedes. A race is fixed at its start for its duration; without one of them, the window of
+    its day (Tempo keeps it to confirm). Times are local to Tempo (no offset: Tempo reads them
+    in its timezone). A field left empty stays absent: without a duration, Tempo keeps the
+    training to confirm."""
     body: dict[str, Any] = {
         "source": SOURCE,
         "external_id": ref,
@@ -96,17 +105,28 @@ def element(ref: str, session: Session, day: date, after: list[str]) -> dict[str
         "title": session.title,
         "notes": session.notes,
     }
-    if session.duration_minutes is not None:
-        body["duration_minutes"] = session.duration_minutes
     clock = None if session.start_time is None else f"{session.start_time:%H:%M}"
     if session.kind == "race":
-        return body | {"scheduling": "fixed"} | ({"start": f"{day}T{clock}"} if clock else {})
+        if clock is not None and session.duration_minutes is not None:
+            return body | {
+                "scheduling": "fixed",
+                "start": f"{day}T{clock}",
+                "duration_minutes": session.duration_minutes,
+            }
+        return body | {  # Tempo's contract for it is pending (README « compétition »)
+            "scheduling": "fixed",
+            "window_start": f"{day}T00:00",
+            "window_end": f"{day + timedelta(days=1)}T00:00",
+        }
+    if session.duration_minutes is not None:
+        body["duration_minutes"] = session.duration_minutes
     week = monday(day)
     body |= {
         "scheduling": "flexible",
         "window_start": f"{week}T00:00",
         "window_end": f"{week + timedelta(days=7)}T00:00",
-        "suggested_day": day.isoformat(),
         "after": after,
     }
-    return body | ({"suggested_time": clock} if clock else {})
+    if session.day is None:  # Tempo takes a suggested time only with a suggested day
+        return body
+    return body | {"suggested_day": day.isoformat()} | ({"suggested_time": clock} if clock else {})

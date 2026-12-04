@@ -10,9 +10,10 @@ The state (a JSON file in the service's volume) keeps:
 
 Tempo receives what differs: a new or changed element (``create_event``), a removed one
 (``delete_event``). Tempo unavailable: the rest waits for the next pass. A refusal (422) is
-logged with Tempo's reason and not sent again until the session changes. A session without a
-day, or whose day is past, is not sent. A training never starts before the end of the
-sessions of its week on earlier days that Tempo has (``after``).
+logged with Tempo's reason and not sent again until the session changes. A session whose day
+is past is not sent; without a day, a training is sent flexible in the week the coach states
+(not sent once that week is past), any other session is not kept. A training with a day never
+starts before the end of the sessions of its week on earlier days that Tempo has (``after``).
 """
 
 import logging
@@ -64,13 +65,17 @@ def read(state: State, mail: Mail, gemini: Gemini) -> None:
     """Apply the coach's ``mail`` to ``state.sessions`` (raises ``GeminiUnavailableError``
     without changing anything)."""
     start = coach.monday(mail.sent)
-    known = {ref: s for ref, s in state.sessions.items() if s.day is not None and s.day >= start}
+    known = {
+        ref: s
+        for ref, s in state.sessions.items()
+        if (when := s.day or s.week) is not None and when >= start
+    }
     reading = gemini.read(Reading, coach.INSTRUCTION, coach.prompt(mail, known), known)
     for ref in reading.cancelled:
         state.sessions.pop(ref, None)
     for number, session in enumerate(reading.sessions, start=1):
-        if session.day is None:
-            logger.warning("coach session without a clear day, not sent: %s", mail.id)
+        if session.day is None and (session.week is None or session.kind == "race"):
+            logger.warning("coach session without a clear day (or week), not sent: %s", mail.id)
             continue
         state.sessions[session.replaces or f"{mail.id}#{number}"] = session.model_copy(
             update={"replaces": None}
@@ -96,21 +101,25 @@ def deliver(state: State, tempo: Tempo, today: date, save: Callable[[], None]) -
                 logger.warning("Tempo refused to remove %s: %s", ref, exc)
         del state.sent[ref]
         save()
-    dated = sorted(
-        ((s.day, ref, s) for ref, s in state.sessions.items() if s.day is not None),
-        key=lambda item: (item[0], item[1]),
-    )
-    for day, ref, session in dated:
-        if day < today:
-            continue
-        after = [
-            other
-            for earlier, other, _ in dated
-            if coach.monday(earlier) == coach.monday(day)
-            and earlier < day
-            and (sent := state.sent.get(other)) is not None
-            and sent.known
-        ]
+    dated = sorted((s.day, ref) for ref, s in state.sessions.items() if s.day is not None)
+    weekly = [(s.week, ref) for ref, s in state.sessions.items() if s.day is None and s.week]
+    for day, ref in dated + weekly:
+        session = state.sessions[ref]
+        if session.day is None:  # a training of the week the coach states
+            if coach.monday(day) + timedelta(days=7) <= today:
+                continue
+            after: list[str] = []
+        else:
+            if day < today:
+                continue
+            after = [
+                other
+                for earlier, other in dated
+                if coach.monday(earlier) == coach.monday(day)
+                and earlier < day
+                and (sent := state.sent.get(other)) is not None
+                and sent.known
+            ]
         element = coach.element(ref, session, day, after)
         previous = state.sent.get(ref)
         if previous is not None and previous.element == element:

@@ -52,7 +52,8 @@ class Settings(BaseSettings):
     """Service-account JSON key with the Vertex AI User role (Docker secret)."""
     gemini_model: str = "gemini-3.5-flash-lite"
     timezone: str = "Europe/Brussels"
-    """Tempo's timezone: the day that is « today » (past sessions are not sent)."""
+    """Tempo's timezone: the day that is « today » (past sessions are not sent) and the day of
+    an e-mail."""
     state_file: Path = Path("/state/state.json")
 
 
@@ -66,6 +67,7 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
         settings.imap_password.get_secret_value(),
         settings.sender,
         settings.authserv_id,
+        tz,
         mailbox=settings.imap_mailbox,
     )
     gemini = Gemini(

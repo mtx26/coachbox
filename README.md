@@ -22,30 +22,45 @@ Une passe toutes les 30 minutes (`python -m coachbox`) :
    jamais une consigne.
 3. **Gemini (Vertex AI), sortie structurée stricte.** Chaque nouvel e-mail est lu une fois,
    dans l'ordre d'arrivée, selon le schéma Pydantic du type « coach » (`coachbox/coach.py`) :
-   séances avec type (entraînement ou compétition), titre, jour, heure, durée totale, contenu.
-   Un champ incertain reste vide, jamais deviné. Gemini reçoit aussi les séances déjà reçues
-   depuis le lundi de la semaine de l'e-mail : une correction du coach reprend l'identifiant
-   de la séance corrigée, une annulation le cite. Aucun lecteur à base de règles.
+   séances avec type (entraînement ou compétition), titre, jour (à défaut, la semaine
+   indiquée), heure, durée totale, contenu. Un champ incertain reste vide, jamais deviné. Le
+   jour de l'e-mail (référence de « demain », « mercredi ») est celui de son en-tête `Date`
+   dans le fuseau `COACHBOX_TIMEZONE`. Gemini reçoit aussi les séances déjà reçues depuis le
+   lundi de la semaine de l'e-mail : une séance que l'e-mail redonne, changée ou non, reprend
+   son identifiant ; une annulation le cite ; un plan qui remplace celui d'une semaine annule
+   les séances de cette semaine qu'il ne contient plus. Aucun lecteur à base de règles.
 4. **Validation.** La réponse doit respecter le schéma : dates réelles, durées positives,
    identifiants de séances réellement donnés. Sinon (ou si Gemini est indisponible, refuse ou
    ne répond pas), l'e-mail reste en attente et sera relu à la passe suivante ; les e-mails
-   suivants attendent aussi (une correction n'est jamais lue avant ce qu'elle corrige).
+   suivants attendent aussi (une correction n'est jamais lue avant ce qu'elle corrige). Un
+   e-mail qui échoue toujours bloque ainsi la file jusqu'à sortir de la fenêtre de 14 jours,
+   sans autre signal que l'avertissement journalisé à chaque passe ; les suivants sont alors
+   lus.
 5. **Envoi à Tempo** (`POST /v1/operations/create_event` et `delete_event`, jeton d'API),
    source `coach`, identifiant externe stable `<Message-ID>#<numéro de la séance dans
    l'e-mail>` :
    - entraînement : activité flexible dans sa semaine (lundi → lundi suivant), jour conseillé
      `suggested_day` et heure conseillée `suggested_time` (préférences), durée
      `duration_minutes` si elle est connue (sinon Tempo la garde « à confirmer »), ordre
-     `after` : les séances de la même semaine aux jours précédents que Tempo a déjà ;
-   - compétition : activité fixe à son heure de départ (sans heure ou sans durée, Tempo la
-     refuse : refus journalisé) ;
+     `after` : les séances de la même semaine aux jours précédents que Tempo a déjà. Sans
+     jour mais avec sa semaine : flexible dans cette semaine, sans jour ni heure conseillés
+     (Tempo n'accepte une heure conseillée qu'avec un jour) et sans `after` ;
+   - compétition : activité fixe à son heure de départ pour sa durée. Sans heure ou sans
+     durée : envoyée sur la fenêtre de son jour (`window_start` à 0 h, `window_end` à 0 h le
+     lendemain), sans `start` ni `duration_minutes` (l'heure ou la durée connue reste dans
+     le contenu), pour que Tempo la garde « à confirmer » sur ce jour et prévienne
+     l'utilisateur. **En attente du contrat de Tempo** : son `create_event` actuel refuse
+     encore une compétition sans `start` (refus 422 journalisé) et coachbox ne la renvoie
+     qu'à son prochain changement ; à déployer après Tempo, ou relire tout (ci-dessous)
+     une fois Tempo à jour ;
    - correction ⇒ même identifiant renvoyé (Tempo la met à jour sur place) ; annulation ⇒
      `delete_event`. Un élément que l'utilisateur a verrouillé, modifié, terminé ou annulé
      n'est jamais écrasé : Tempo en fait une proposition, coachbox n'a rien de plus à gérer.
    Seul ce qui a changé est envoyé. Tempo indisponible : le reste attend la passe suivante
    (sans relire l'e-mail). Un refus (422) est journalisé avec la raison donnée par Tempo et
-   n'est pas renvoyé tant que la séance ne change pas. Une séance sans jour clair ou dont le
-   jour est passé n'est pas envoyée (journalisé).
+   n'est pas renvoyé tant que la séance ne change pas. Une séance dont le jour (ou, sans
+   jour, la semaine) est passé n'est pas envoyée ; une séance sans jour ni semaine, ou une
+   compétition sans jour, n'est pas envoyée (journalisé).
 
 L'état (e-mails lus, séances du coach, éléments envoyés) est un fichier JSON,
 `COACHBOX_STATE_FILE` (`/state/state.json`), réécrit en entier puis renommé à chaque étape.
@@ -67,7 +82,7 @@ dans `/run/secrets/<nom>`.
 | `COACHBOX_VERTEX_PROJECT_ID`, `COACHBOX_VERTEX_REGION` | Projet Google Cloud et région Vertex AI (`global` par défaut). |
 | secret `coachbox_gcp_credentials` | Clé JSON d'un compte de service avec le rôle Vertex AI User (chemin : `COACHBOX_GCP_CREDENTIALS_FILE`). |
 | `COACHBOX_GEMINI_MODEL` | Modèle Gemini (`gemini-3.5-flash-lite` par défaut, celui de Tempo). |
-| `COACHBOX_TIMEZONE` | Fuseau de Tempo (`Europe/Brussels` par défaut) : le jour « aujourd'hui ». |
+| `COACHBOX_TIMEZONE` | Fuseau de Tempo (`Europe/Brussels` par défaut) : le jour « aujourd'hui » et le jour d'un e-mail. |
 | `COACHBOX_STATE_FILE` | Fichier d'état (`/state/state.json` par défaut). |
 
 Tous les réglages sans valeur par défaut sont obligatoires : il manque l'un d'eux, le service
@@ -85,7 +100,9 @@ s'arrête au démarrage en le nommant.
   (raison). Jamais le contenu d'un e-mail.
 - Relire tout depuis le début : arrêter le service et supprimer le fichier d'état. Les
   e-mails des 14 derniers jours sont relus ; Tempo met à jour sur place les séances déjà
-  connues (même identifiant), sans doublon.
+  connues (même identifiant). L'identifiant dépend du rang de la séance dans la réponse de
+  Gemini : relu, un e-mail redonne en général le même ordre, donc en général sans doublon,
+  sans garantie (un doublon se supprime dans la conversation de Tempo).
 
 ## Ajouter un type d'e-mail
 
