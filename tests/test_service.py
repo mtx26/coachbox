@@ -1,0 +1,266 @@
+"""A pass with simulated Gemini answers and a simulated Tempo API: what Tempo receives."""
+
+import json
+from datetime import date
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import httpx2
+import pytest
+from google.genai import errors
+
+from coachbox.gemini import Gemini
+from coachbox.mail import Mail
+from coachbox.service import State, run_once
+from coachbox.tempo import Tempo
+
+TODAY = date(2026, 11, 20)  # a Friday
+WEEK = {"window_start": "2026-11-23T00:00", "window_end": "2026-11-30T00:00"}
+
+
+def session(title: str, day: str | None, **fields: Any) -> dict[str, Any]:
+    return {
+        "kind": "training",
+        "title": title,
+        "day": day,
+        "start_time": None,
+        "duration_minutes": None,
+        "notes": "",
+        "replaces": None,
+    } | fields
+
+
+def answer(*sessions: dict[str, Any], cancelled: tuple[str, ...] = ()) -> str:
+    return json.dumps({"sessions": list(sessions), "cancelled": list(cancelled)})
+
+
+class Models:
+    """``client.models`` of google-genai: the answers given in turn, the prompts received."""
+
+    def __init__(self) -> None:
+        self.answers: list[str | Exception] = []
+        self.prompts: list[str] = []
+
+    def generate_content(self, *, model: str, contents: str, config: Any) -> Any:
+        self.prompts.append(contents)
+        given = self.answers.pop(0)
+        if isinstance(given, Exception):
+            raise given
+        return SimpleNamespace(text=given)
+
+
+class Api:
+    """Tempo's ``/v1/operations``: the calls received; ``down`` answers 503, ``refused`` 422."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.down = False
+        self.refused: dict[str, str] = {}
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        assert request.headers["Authorization"] == "Bearer token"
+        if self.down:
+            return httpx2.Response(503)
+        body = json.loads(request.content)
+        name = request.url.path.removeprefix("/v1/operations/")
+        if (reason := self.refused.get(body["external_id"])) is not None:
+            return httpx2.Response(422, json={"detail": reason})
+        self.calls.append((name, body))
+        return httpx2.Response(200, json={"ok": True, "result": {"outcome": "created"}})
+
+
+class Box:
+    """One coachbox: its mailbox, its Gemini, Tempo and its state file."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.mails: list[Mail] = []
+        self.models = Models()
+        self.api = Api()
+        self.path = tmp_path / "state.json"
+
+    def fetch(self, since: date, today: date) -> list[Mail]:
+        assert (since, today) == (date(2026, 11, 6), TODAY)
+        return self.mails
+
+    def receive(self, id_: str, *answers: str | Exception, text: str = "") -> None:
+        self.mails.append(Mail(id_, TODAY, text))
+        self.models.answers += answers
+
+    def run(self) -> list[tuple[str, dict[str, Any]]]:
+        """One pass; the calls Tempo received during it."""
+        before = len(self.api.calls)
+        http = httpx2.Client(
+            base_url="http://tempo",
+            headers={"Authorization": "Bearer token"},
+            transport=httpx2.MockTransport(self.api),
+        )
+        with http:
+            run_once(
+                self,
+                Gemini(SimpleNamespace(models=self.models), "m"),
+                Tempo(http),
+                self.path,
+                TODAY,
+            )
+        return self.api.calls[before:]
+
+
+@pytest.fixture
+def box(tmp_path: Path) -> Box:
+    return Box(tmp_path)
+
+
+def element(ref: str, title: str, day: str, **fields: Any) -> dict[str, Any]:
+    return {
+        "source": "coach",
+        "external_id": ref,
+        "kind": "training",
+        "title": title,
+        "notes": "",
+        "scheduling": "flexible",
+        **WEEK,
+        "suggested_day": day,
+        "after": [],
+    } | fields
+
+
+def test_sortie_1h30_is_sent_once_with_its_duration_and_day(box: Box) -> None:
+    box.receive(
+        "m1@club.be",
+        answer(session("Sortie", "2026-11-25", duration_minutes=90)),
+        text="Mercredi : Sortie 1h30",
+    )
+    assert box.run() == [
+        ("create_event", element("m1@club.be#1", "Sortie", "2026-11-25", duration_minutes=90))
+    ]
+    assert box.models.prompts[0].startswith("E-mail date: 2026-11-20 (Friday).")
+    assert box.models.prompts[0].endswith("E-mail:\nMercredi : Sortie 1h30")
+    assert box.run() == [] and len(box.models.prompts) == 1  # read once, sent once
+
+
+def test_footing_18h_has_a_suggested_time_and_no_duration(box: Box) -> None:
+    box.receive("m1", answer(session("Footing", "2026-11-24", start_time="18:00")))
+    # No duration: Tempo keeps the session to confirm.
+    assert box.run() == [
+        ("create_event", element("m1#1", "Footing", "2026-11-24", suggested_time="18:00"))
+    ]
+
+
+def test_weekly_plan_1h15_in_the_order_of_the_week(box: Box) -> None:
+    box.receive(
+        "plan",
+        answer(
+            session("Sortie longue", "2026-11-29", duration_minutes=85),
+            session("Test VMA", "2026-11-25", notes="RAC : 10'"),
+            session("Endurance", "2026-11-27", duration_minutes=75, notes="1h15'"),
+        ),
+    )
+    assert box.run() == [
+        ("create_event", element("plan#2", "Test VMA", "2026-11-25", notes="RAC : 10'")),
+        (
+            "create_event",
+            element(
+                "plan#3",
+                "Endurance",
+                "2026-11-27",
+                notes="1h15'",
+                duration_minutes=75,
+                after=["plan#2"],
+            ),
+        ),
+        (
+            "create_event",
+            element(
+                "plan#1",
+                "Sortie longue",
+                "2026-11-29",
+                duration_minutes=85,
+                after=["plan#2", "plan#3"],
+            ),
+        ),
+    ]
+
+
+def test_ambiguous_fields_stay_empty(box: Box) -> None:
+    box.receive(
+        "m1",
+        answer(session("Footing", "2026-11-25"), session("Fractionné", None)),
+        text="Mercredi footing 40' + 20', et un fractionné cette semaine",
+    )
+    # Two possible totals: no duration (to confirm); no clear day: not sent.
+    assert box.run() == [("create_event", element("m1#1", "Footing", "2026-11-25"))]
+
+
+def test_a_correction_updates_and_a_cancellation_deletes(box: Box) -> None:
+    box.receive(
+        "m1",
+        answer(
+            session("Footing", "2026-11-25", duration_minutes=45),
+            session("Fractionné", "2026-11-27", duration_minutes=60),
+        ),
+    )
+    box.run()
+    box.receive(
+        "m2",
+        answer(session("Footing", "2026-11-25", duration_minutes=60, replaces="m1#1")),
+        text="Correction : mercredi, 1h et pas 45'",
+    )
+    assert box.run() == [
+        ("create_event", element("m1#1", "Footing", "2026-11-25", duration_minutes=60))
+    ]
+    assert '"id": "m1#1"' in box.models.prompts[1]  # the sessions already received
+    box.receive("m3", answer(cancelled=("m1#2",)), text="Pas de fractionné vendredi")
+    assert box.run() == [("delete_event", {"source": "coach", "external_id": "m1#2"})]
+
+
+@pytest.mark.parametrize(
+    "unusable",
+    [
+        errors.ServerError(503, {"error": {"code": 503, "status": "UNAVAILABLE"}}),
+        "",  # declined
+        answer(session("Footing", "2026-02-30")),  # not a real date
+        answer(session("Footing", "2026-11-25", duration_minutes=0)),
+        answer(session("Footing", "2026-11-25", replaces="m0#1")),  # never received
+    ],
+)
+def test_without_a_valid_gemini_answer_the_e_mail_waits(box: Box, unusable: Any) -> None:
+    box.receive("m1", unusable, answer(session("Footing", "2026-11-25")))
+    box.receive("m2", answer(session("Sortie", "2026-11-26")))
+    assert box.run() == [] and State.load(box.path).read == []  # m2 is not read before m1
+    assert [body["external_id"] for _, body in box.run()] == ["m1#1", "m2#1"]
+
+
+def test_without_tempo_the_sessions_wait_and_gemini_is_not_asked_again(box: Box) -> None:
+    box.receive("m1", answer(session("Footing", "2026-11-25")))
+    box.api.down = True
+    assert box.run() == []
+    box.api.down = False
+    assert box.run() == [("create_event", element("m1#1", "Footing", "2026-11-25"))]
+    assert len(box.models.prompts) == 1
+
+
+def test_a_refused_session_is_not_sent_again_nor_followed(box: Box) -> None:
+    box.receive(
+        "m1",
+        answer(session("Footing", "2026-11-24"), session("Sortie", "2026-11-26")),
+    )
+    box.api.refused["m1#1"] = "fenêtre plus courte que la durée"
+    assert box.run() == [("create_event", element("m1#2", "Sortie", "2026-11-26"))]
+    assert box.run() == []
+
+
+def test_a_session_whose_day_is_past_is_not_sent(box: Box) -> None:
+    box.receive("m1", answer(session("Footing", "2026-11-19"), session("Sortie", "2026-11-20")))
+    assert box.run() == [
+        (
+            "create_event",
+            element(
+                "m1#2",
+                "Sortie",
+                "2026-11-20",
+                window_start="2026-11-16T00:00",
+                window_end="2026-11-23T00:00",
+            ),
+        )
+    ]

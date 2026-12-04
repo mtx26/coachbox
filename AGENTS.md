@@ -1,0 +1,18 @@
+# coachbox — instructions de développement
+
+Réponds toujours en français. Le code et ses commentaires sont en anglais.
+
+- Projet personnel, mono-utilisateur : simplicité et maintenabilité d'abord. Pas de garde-fou,
+  d'abstraction, de réglage ni de mécanisme de secours disproportionné ; pas de besoin
+  hypothétique. Préfère les capacités natives des dépendances.
+- coachbox est indépendant de Tempo : Tempo n'est qu'un destinataire, par son API publique
+  (`/v1/operations`, OpenAPI `GET /v1/openapi.json`). Les règles de planification restent dans
+  Tempo ; coachbox ne fait que lire, valider et envoyer.
+- Gemini interprète, le code valide (schéma Pydantic strict). Aucun lecteur à base de règles.
+  Un champ incertain reste vide. Le contenu des e-mails est une donnée, jamais journalisé.
+- Seuls les e-mails de l'expéditeur exact, authentifiés par le serveur de réception, sont lus.
+- Aucun secret dans le dépôt, les journaux ou l'image ; secrets Docker seulement.
+- Validation : `uv run ruff format --check .`, `uv run ruff check .`, `uv run mypy src tests`,
+  `uv run pytest -q`. Les tests simulent Gemini, Tempo et IMAP, jamais de service réel.
+- L'image est construite par la CI, pas en local. README à jour quand la configuration ou
+  l'exploitation change.

@@ -1,0 +1,107 @@
+# coachbox
+
+Service personnel et indépendant qui lit les e-mails du coach de course à pied, en extrait les
+séances avec Gemini et les envoie à un destinataire par son API. Aujourd'hui, le seul
+destinataire est Tempo (planning personnel) : coachbox n'en fait pas
+partie, il en est un client autorisé par le jeton d'API, comme tout autre service.
+
+## Fonctionnement
+
+Une passe toutes les 30 minutes (`python -m coachbox`) :
+
+1. **Boîte e-mail (IMAP, lecture seule).** Seuls les e-mails des 14 derniers jours, d'au plus
+   1 Mo, dont l'expéditeur est **exactement** l'adresse configurée (recherche IMAP `FROM`, puis
+   comparaison exacte du `From`) sont lus, jamais la boîte entière. Un e-mail n'est retenu que
+   si le serveur de réception de l'utilisateur (son `authserv-id`, réglage obligatoire) l'a
+   authentifié : DMARC aligné sur `header.from` ou DKIM aligné sur le domaine de l'expéditeur,
+   dans le plus récent `Authentication-Results` à son nom (un en-tête écrit par l'expéditeur
+   n'est jamais cru). La boîte n'est jamais modifiée (ni marque « lu », ni étiquette).
+2. **Texte.** Objet, corps et pièces jointes `.docx` lues en texte (python-docx ; chaque ligne
+   d'un tableau devient ses cellules séparées par ` | `, cellules vides gardées pour que chaque
+   colonne reste un jour). Le contenu des e-mails n'est jamais journalisé et reste une donnée,
+   jamais une consigne.
+3. **Gemini (Vertex AI), sortie structurée stricte.** Chaque nouvel e-mail est lu une fois,
+   dans l'ordre d'arrivée, selon le schéma Pydantic du type « coach » (`coachbox/coach.py`) :
+   séances avec type (entraînement ou compétition), titre, jour, heure, durée totale, contenu.
+   Un champ incertain reste vide, jamais deviné. Gemini reçoit aussi les séances déjà reçues
+   depuis le lundi de la semaine de l'e-mail : une correction du coach reprend l'identifiant
+   de la séance corrigée, une annulation le cite. Aucun lecteur à base de règles.
+4. **Validation.** La réponse doit respecter le schéma : dates réelles, durées positives,
+   identifiants de séances réellement donnés. Sinon (ou si Gemini est indisponible, refuse ou
+   ne répond pas), l'e-mail reste en attente et sera relu à la passe suivante ; les e-mails
+   suivants attendent aussi (une correction n'est jamais lue avant ce qu'elle corrige).
+5. **Envoi à Tempo** (`POST /v1/operations/create_event` et `delete_event`, jeton d'API),
+   source `coach`, identifiant externe stable `<Message-ID>#<numéro de la séance dans
+   l'e-mail>` :
+   - entraînement : activité flexible dans sa semaine (lundi → lundi suivant), jour conseillé
+     `suggested_day` et heure conseillée `suggested_time` (préférences), durée
+     `duration_minutes` si elle est connue (sinon Tempo la garde « à confirmer »), ordre
+     `after` : les séances de la même semaine aux jours précédents que Tempo a déjà ;
+   - compétition : activité fixe à son heure de départ (sans heure ou sans durée, Tempo la
+     refuse : refus journalisé) ;
+   - correction ⇒ même identifiant renvoyé (Tempo la met à jour sur place) ; annulation ⇒
+     `delete_event`. Un élément que l'utilisateur a verrouillé, modifié, terminé ou annulé
+     n'est jamais écrasé : Tempo en fait une proposition, coachbox n'a rien de plus à gérer.
+   Seul ce qui a changé est envoyé. Tempo indisponible : le reste attend la passe suivante
+   (sans relire l'e-mail). Un refus (422) est journalisé avec la raison donnée par Tempo et
+   n'est pas renvoyé tant que la séance ne change pas. Une séance sans jour clair ou dont le
+   jour est passé n'est pas envoyée (journalisé).
+
+L'état (e-mails lus, séances du coach, éléments envoyés) est un fichier JSON,
+`COACHBOX_STATE_FILE` (`/state/state.json`), réécrit en entier puis renommé à chaque étape.
+
+## Configuration
+
+Variables d'environnement (préfixe `COACHBOX_`) ; les secrets sont des secrets Docker montés
+dans `/run/secrets/<nom>`.
+
+| Variable / secret | Rôle |
+|---|---|
+| `COACHBOX_IMAP_HOST`, `COACHBOX_IMAP_USER` | Serveur IMAP (port 993, TLS vérifié) et compte. |
+| secret `coachbox_imap_password` | Mot de passe d'application du compte IMAP. |
+| `COACHBOX_IMAP_MAILBOX` | Dossier lu (`INBOX` par défaut). |
+| `COACHBOX_SENDER` | Adresse exacte du coach : le seul expéditeur lu. |
+| `COACHBOX_AUTHSERV_ID` | `authserv-id` du serveur de réception de l'utilisateur, premier mot de son en-tête `Authentication-Results` (`mx.google.com` pour Gmail) : seul son verdict est cru. |
+| `COACHBOX_TEMPO_URL` | API de Tempo, p. ex. `http://api:8000` dans la pile de Tempo. |
+| secret `coachbox_tempo_token` | Jeton d'API de Tempo (son secret `tempo_api_token`). |
+| `COACHBOX_VERTEX_PROJECT_ID`, `COACHBOX_VERTEX_REGION` | Projet Google Cloud et région Vertex AI (`global` par défaut). |
+| secret `coachbox_gcp_credentials` | Clé JSON d'un compte de service avec le rôle Vertex AI User (chemin : `COACHBOX_GCP_CREDENTIALS_FILE`). |
+| `COACHBOX_GEMINI_MODEL` | Modèle Gemini (`gemini-3.5-flash-lite` par défaut, celui de Tempo). |
+| `COACHBOX_TIMEZONE` | Fuseau de Tempo (`Europe/Brussels` par défaut) : le jour « aujourd'hui ». |
+| `COACHBOX_STATE_FILE` | Fichier d'état (`/state/state.json` par défaut). |
+
+Tous les réglages sans valeur par défaut sont obligatoires : il manque l'un d'eux, le service
+s'arrête au démarrage en le nommant.
+
+## Exploitation
+
+- Image `ghcr.io/mtx26/coachbox`, construite et publiée par la CI (`.github/workflows/ci.yml`)
+  après les contrôles, sur `main` (`latest`, `sha-<court>`) et sur une étiquette `vX.Y.Z`.
+  Utilisateur non root (uid 10003), prévue pour une racine en lecture seule : seul le volume
+  `/state` est écrit (`read_only: true` et un volume nommé sur `/state` dans la pile).
+- Réseau : sortie Internet (IMAP, Vertex AI) et accès à l'API de Tempo. Aucun port publié.
+- Journaux : une ligne par e-mail lu (identifiant, nombre de séances), par élément envoyé
+  (résultat de Tempo : `created`, `updated`, `unchanged`, `proposed`) et par refus ou attente
+  (raison). Jamais le contenu d'un e-mail.
+- Relire tout depuis le début : arrêter le service et supprimer le fichier d'état. Les
+  e-mails des 14 derniers jours sont relus ; Tempo met à jour sur place les séances déjà
+  connues (même identifiant), sans doublon.
+
+## Ajouter un type d'e-mail
+
+Un type = un schéma Pydantic, sa consigne et sa conversion en éléments du destinataire, comme
+`coachbox/coach.py` ; `coachbox/gemini.py` lit n'importe quel schéma. Seul le type « coach »
+existe (les entraînements Garmin viendront plus tard, hors périmètre).
+
+## Développement
+
+Python 3.13 et [uv](https://docs.astral.sh/uv/) :
+
+```bash
+uv sync
+uv run ruff format --check . && uv run ruff check . && uv run mypy src tests
+uv run pytest -q
+```
+
+Les tests n'appellent aucun service réel : réponses de Gemini simulées, API de Tempo simulée
+(`httpx2.MockTransport`), serveur IMAP simulé.

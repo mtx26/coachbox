@@ -1,0 +1,162 @@
+"""The coach's e-mails, read from ONE authorised sender (never the whole mailbox).
+
+- The mailbox is opened read-only (``EXAMINE``) and searched server-side with
+  ``FROM <sender> SINCE <date> SMALLER <1 MB>``: other messages are never downloaded.
+- A message is kept only when its ``From`` is exactly the sender AND the user's own receiving
+  server authenticated it (``authenticated``: its DMARC, or aligned DKIM, verdict).
+- ``.docx`` attachments are read as text (python-docx), tables row by row, empty cells kept so
+  that a column stays a day. Message contents are never logged.
+"""
+
+import hashlib
+import imaplib
+import io
+import logging
+import re
+import ssl
+from dataclasses import dataclass
+from datetime import date
+from email.message import EmailMessage
+from email.parser import BytesParser
+from email.policy import default as default_policy
+from email.utils import parseaddr
+
+from docx import Document
+from docx.table import Table
+
+logger = logging.getLogger(__name__)
+MAX_MESSAGE_BYTES = 1_000_000
+DOCX_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+@dataclass(frozen=True, slots=True)
+class Mail:
+    id: str
+    """Message-ID (without its angle brackets), else a digest of the message."""
+    sent: date
+    """Day of its ``Date`` header: the reference of relative days (« demain », « mercredi »)."""
+    text: str
+    """Subject, body and the text of its ``.docx`` attachments."""
+
+
+def authenticated(message: EmailMessage, sender: str, trusted_authserv_id: str) -> bool:
+    """True when the user's OWN receiving server recorded, for the sender's domain, DMARC pass
+    (``header.from`` aligned) or DKIM pass (``header.d`` / ``header.i``).
+
+    Only the topmost ``Authentication-Results`` header carrying ``trusted_authserv_id`` counts
+    (RFC 8601: the receiving server adds it last and removes forged copies of its own id). A
+    header written by the sender or by any other server is never trusted, so a forged
+    ``From`` with a forged ``dmarc=pass`` is rejected."""
+    domain = re.escape(sender.rsplit("@", 1)[-1].casefold())
+    trusted = trusted_authserv_id.strip().casefold()
+    aligned_dmarc = re.compile(rf"^dmarc=pass\b.*\bheader\.from={domain}(?![\w.-])")
+    aligned_dkim = re.compile(rf"^dkim=pass\b.*\bheader\.d={domain}(?![\w.-])")
+    aligned_dkim_i = re.compile(rf"^dkim=pass\b.*\bheader\.i=[^\s;]*@{domain}(?![\w.-])")
+    for header in message.get_all("Authentication-Results", []):
+        parts = [p.strip() for p in str(header).casefold().split(";")]
+        if not parts or not parts[0] or parts[0].split()[0] != trusted:
+            continue
+        return any(
+            aligned_dmarc.search(r) or aligned_dkim.search(r) or aligned_dkim_i.search(r)
+            for r in parts[1:]
+        )  # the topmost trusted header decides; older copies are ignored
+    return False
+
+
+def docx_text(data: bytes) -> str:
+    """The text of a ``.docx``: paragraphs, and each table row as its cells joined by `` | ``
+    (a merged cell repeats its text over the columns it covers)."""
+    lines: list[str] = []
+    for block in Document(io.BytesIO(data)).iter_inner_content():
+        if isinstance(block, Table):
+            lines += [
+                " | ".join(" / ".join(cell.text.splitlines()) for cell in row.cells)
+                for row in block.rows
+            ]
+        else:
+            lines.append(block.text)
+    return "\n".join(line for line in lines if line.strip())
+
+
+def _attachments(message: EmailMessage) -> list[str]:
+    texts: list[str] = []
+    for part in message.iter_attachments():
+        name = str(part.get_filename() or "plan.docx")
+        if part.get_content_type() != DOCX_TYPE and not name.casefold().endswith(".docx"):
+            continue
+        content = part.get_payload(decode=True)
+        try:
+            texts.append(f"Pièce jointe « {name} » :\n{docx_text(bytes(content))}")
+        except Exception as exc:  # python-docx raises several types for corrupt files
+            logger.warning("unreadable .docx attachment ignored (%s)", type(exc).__name__)
+    return texts
+
+
+def read(raw: bytes, sender: str, trusted_authserv_id: str, today: date) -> Mail | None:
+    """The e-mail ``raw`` if it comes exactly from ``sender`` and the receiving server
+    authenticated it, else None. Without a ``Date`` header, ``today`` is its day."""
+    message = BytesParser(policy=default_policy).parsebytes(raw)
+    if not isinstance(message, EmailMessage):
+        return None
+    if parseaddr(str(message.get("From", "")))[1].casefold() != sender.casefold():
+        return None  # the server search is not trusted alone
+    if not authenticated(message, sender, trusted_authserv_id):
+        logger.warning("coach e-mail ignored: sender authentication not proven")
+        return None
+    dated = getattr(message.get("Date"), "datetime", None)
+    body = message.get_body(preferencelist=("plain", "html"))
+    content = "" if body is None else body.get_content()
+    parts = [f"Objet : {message.get('Subject', '')}", str(content), *_attachments(message)]
+    return Mail(
+        str(message.get("Message-ID", "")).strip().strip("<>")
+        or hashlib.sha256(raw).hexdigest()[:32],
+        today if dated is None else dated.date(),
+        "\n\n".join(parts),
+    )
+
+
+class Mailbox:
+    def __init__(
+        self,
+        host: str,
+        user: str,
+        password: str,
+        sender: str,
+        trusted_authserv_id: str,
+        *,
+        mailbox: str = "INBOX",
+        port: int = 993,
+    ) -> None:
+        if "@" not in sender or any(c in sender for c in '"\\\r\n '):
+            raise ValueError("the sender must be one plain e-mail address")
+        self._host, self._port, self._user, self._password = host, port, user, password
+        self._sender, self._authserv, self._mailbox = sender, trusted_authserv_id, mailbox
+
+    def fetch(self, since: date, today: date) -> list[Mail]:
+        """The sender's authenticated e-mails received since ``since``, oldest first."""
+        mails: list[Mail] = []
+        context = ssl.create_default_context()
+        with imaplib.IMAP4_SSL(self._host, self._port, ssl_context=context, timeout=60) as imap:
+            imap.login(self._user, self._password)
+            status, _ = imap.select(self._mailbox, readonly=True)
+            if status != "OK":
+                raise RuntimeError("cannot open the configured mailbox")
+            status, data = imap.uid(
+                "SEARCH",
+                "FROM",
+                f'"{self._sender}"',
+                "SINCE",
+                f"{since.day:02d}-{_MONTHS[since.month - 1]}-{since.year}",
+                "SMALLER",
+                str(MAX_MESSAGE_BYTES + 1),
+            )
+            if status != "OK":
+                raise RuntimeError("IMAP search failed")
+            for uid in (data[0] or b"").split():
+                status, parts = imap.uid("FETCH", uid.decode(), "(BODY.PEEK[])")
+                raw = next((p[1] for p in parts if isinstance(p, tuple)), None)
+                if status == "OK" and isinstance(raw, bytes):
+                    mail = read(raw, self._sender, self._authserv, today)
+                    mails += [] if mail is None else [mail]
+        return mails
