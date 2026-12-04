@@ -15,7 +15,11 @@ Une passe toutes les 30 minutes (`python -m coachbox`) :
    si le serveur de réception de l'utilisateur (son `authserv-id`, réglage obligatoire) l'a
    authentifié : DMARC aligné sur `header.from` ou DKIM aligné sur le domaine de l'expéditeur,
    dans le plus récent `Authentication-Results` à son nom (un en-tête écrit par l'expéditeur
-   n'est jamais cru). La boîte n'est jamais modifiée (ni marque « lu », ni étiquette).
+   n'est jamais cru). La boîte n'est jamais modifiée (ni marque « lu », ni étiquette). Avec
+   `COACHBOX_SINCE`, un e-mail dont l'en-tête `Date` est antérieur est écarté avant tout le
+   reste : jamais lu par Gemini, envoyé ni gardé en attente (la coupure se fait sur cet
+   en-tête, car la recherche IMAP `SINCE` ne connaît que des jours ; un e-mail sans `Date`
+   est gardé).
 2. **Texte.** Objet, corps et pièces jointes `.docx` lues en texte (python-docx ; chaque ligne
    d'un tableau devient ses cellules séparées par ` | `, cellules vides gardées pour que chaque
    colonne reste un jour). Le contenu des e-mails n'est jamais journalisé et reste une donnée,
@@ -48,11 +52,8 @@ Une passe toutes les 30 minutes (`python -m coachbox`) :
    - compétition : activité fixe à son heure de départ pour sa durée. Sans heure ou sans
      durée : envoyée sur la fenêtre de son jour (`window_start` à 0 h, `window_end` à 0 h le
      lendemain), sans `start` ni `duration_minutes` (l'heure ou la durée connue reste dans
-     le contenu), pour que Tempo la garde « à confirmer » sur ce jour et prévienne
-     l'utilisateur. **En attente du contrat de Tempo** : son `create_event` actuel refuse
-     encore une compétition sans `start` (refus 422 journalisé) et coachbox ne la renvoie
-     qu'à son prochain changement ; à déployer après Tempo, ou relire tout (ci-dessous)
-     une fois Tempo à jour ;
+     le contenu) : Tempo la garde « à confirmer » sur la fenêtre de ce jour et prévient
+     l'utilisateur ;
    - correction ⇒ même identifiant renvoyé (Tempo la met à jour sur place) ; annulation ⇒
      `delete_event`. Un élément que l'utilisateur a verrouillé, modifié, terminé ou annulé
      n'est jamais écrasé : Tempo en fait une proposition, coachbox n'a rien de plus à gérer.
@@ -84,8 +85,10 @@ dans `/run/secrets/<nom>`.
 | `COACHBOX_GEMINI_MODEL` | Modèle Gemini (`gemini-3.5-flash-lite` par défaut, celui de Tempo). |
 | `COACHBOX_TIMEZONE` | Fuseau de Tempo (`Europe/Brussels` par défaut) : le jour « aujourd'hui » et le jour d'un e-mail. |
 | `COACHBOX_STATE_FILE` | Fichier d'état (`/state/state.json` par défaut). |
+| `COACHBOX_SINCE` | Facultatif : date-heure ISO 8601 avec son fuseau (p. ex. `2026-12-04T10:00:00+01:00`) ; un e-mail envoyé avant (en-tête `Date`) n'est jamais lu. Sert au passage depuis Tempo (ci-dessous). Sans réglage, tous les e-mails des 14 derniers jours. |
 
-Tous les réglages sans valeur par défaut sont obligatoires : il manque l'un d'eux, le service
+Tous les réglages sans valeur par défaut, sauf `COACHBOX_SINCE`, sont obligatoires : il manque
+l'un d'eux (ou une valeur est invalide, une date-heure sans fuseau par exemple), le service
 s'arrête au démarrage en le nommant.
 
 ## Exploitation
@@ -99,10 +102,28 @@ s'arrête au démarrage en le nommant.
   (résultat de Tempo : `created`, `updated`, `unchanged`, `proposed`) et par refus ou attente
   (raison). Jamais le contenu d'un e-mail.
 - Relire tout depuis le début : arrêter le service et supprimer le fichier d'état. Les
-  e-mails des 14 derniers jours sont relus ; Tempo met à jour sur place les séances déjà
-  connues (même identifiant). L'identifiant dépend du rang de la séance dans la réponse de
-  Gemini : relu, un e-mail redonne en général le même ordre, donc en général sans doublon,
-  sans garantie (un doublon se supprime dans la conversation de Tempo).
+  e-mails des 14 derniers jours (envoyés depuis `COACHBOX_SINCE` s'il est réglé) sont relus ;
+  Tempo met à jour sur place les séances déjà connues (même identifiant). L'identifiant dépend
+  du rang de la séance dans la réponse de Gemini : relu, un e-mail redonne en général le même
+  ordre, donc en général sans doublon, sans garantie (un doublon se supprime dans la
+  conversation de Tempo).
+
+## Passage depuis Tempo
+
+Avant le commit `5d9f4c6`, Tempo lisait lui-même les e-mails du coach ; les séances qu'il a
+importées ont d'autres identifiants que ceux de coachbox. Sans précaution, la première passe
+de coachbox relirait les e-mails des 14 derniers jours et créerait des doublons.
+
+1. **Tempo d'abord** : déployer la version sans lecture des e-mails (`5d9f4c6` ou suivante,
+   README de Tempo, « Passage à coachbox »), qui accepte aussi les compétitions « à
+   confirmer ». Noter l'heure de ce déploiement.
+2. **coachbox ensuite**, avec `COACHBOX_SINCE` à cette heure, fuseau compris : les e-mails
+   envoyés avant, déjà importés par Tempo, ne sont jamais lus ; les suivants le sont
+   normalement. Le réglage peut rester en place : 14 jours plus tard, il n'écarte plus rien.
+
+L'ancien Tempo lisait la boîte toutes les 30 minutes (par défaut) : un e-mail du coach arrivé
+dans la demi-heure précédant le déploiement de l'étape 1 peut n'être lu par aucun des deux.
+Vérifier la boîte et, au besoin, en donner les séances dans la conversation de Tempo.
 
 ## Ajouter un type d'e-mail
 

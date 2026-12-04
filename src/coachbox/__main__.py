@@ -12,7 +12,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import httpx2
-from pydantic import SecretStr
+from pydantic import AwareDatetime, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from coachbox.gemini import Gemini, client
@@ -55,6 +55,10 @@ class Settings(BaseSettings):
     """Tempo's timezone: the day that is « today » (past sessions are not sent) and the day of
     an e-mail."""
     state_file: Path = Path("/state/state.json")
+    since: AwareDatetime | None = None
+    """Optional, ISO 8601 with its offset: an e-mail sent before (``Date`` header) is never
+    read, e.g. the deployment of the Tempo that stopped reading them (README « Passage depuis
+    Tempo »)."""
 
 
 def main() -> None:  # pragma: no cover - process loop, the pass is tested
@@ -69,6 +73,7 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
         settings.authserv_id,
         tz,
         mailbox=settings.imap_mailbox,
+        cutoff=settings.since,
     )
     gemini = Gemini(
         client(settings.vertex_project_id, settings.vertex_region, settings.gcp_credentials_file),

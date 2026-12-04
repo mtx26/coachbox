@@ -2,7 +2,7 @@
 
 import io
 import logging
-from datetime import date
+from datetime import date, datetime
 from email.message import EmailMessage
 from typing import Any, ClassVar
 from zoneinfo import ZoneInfo
@@ -186,3 +186,31 @@ def test_fetch_searches_only_the_sender_read_only(monkeypatch: pytest.MonkeyPatc
         "1000001",
     ) in FakeImap.calls
     assert all(call[-1] == "(BODY.PEEK[])" for call in FakeImap.calls if call[0] == "FETCH")
+
+
+def test_e_mails_sent_before_since_are_never_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    def sent_at(id_: str, when: str | None) -> bytes:
+        m = coach_message()
+        m.replace_header("Message-ID", f"<{id_}>")
+        del m["Date"]
+        if when is not None:
+            m["Date"] = when
+        m.set_content("Demain footing 45'")
+        return m.as_bytes()
+
+    FakeImap.messages = [
+        sent_at("before", "Fri, 04 Dec 2026 09:59:59 +0100"),
+        sent_at("at", "Fri, 04 Dec 2026 09:00:00 +0000"),  # 10:00 in Brussels
+        sent_at("after", "Fri, 04 Dec 2026 10:30:00 +0100"),
+        sent_at("undated", None),  # its time unknown: read, as an e-mail of today
+    ]
+    FakeImap.calls = []
+    monkeypatch.setattr("imaplib.IMAP4_SSL", FakeImap)
+    since = datetime(2026, 12, 4, 10, 0, tzinfo=TZ)
+    mailbox = Mailbox("imap.example", "me", "pw", COACH, MX, TZ, cutoff=since)
+    mails = mailbox.fetch(date(2026, 11, 20), date(2026, 12, 4))
+    assert [m.id for m in mails] == ["at", "after", "undated"]
+    # The server search is unchanged: IMAP SINCE only knows days.
+    assert ("SEARCH", "FROM", f'"{COACH}"', "SINCE", "20-Nov-2026", "SMALLER", "1000001") in (
+        FakeImap.calls
+    )

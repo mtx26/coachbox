@@ -113,7 +113,7 @@ def element(ref: str, session: Session, day: date, after: list[str]) -> dict[str
                 "start": f"{day}T{clock}",
                 "duration_minutes": session.duration_minutes,
             }
-        return body | {  # Tempo's contract for it is pending (README « compétition »)
+        return body | {  # Tempo keeps it to confirm in the window of its day
             "scheduling": "fixed",
             "window_start": f"{day}T00:00",
             "window_end": f"{day + timedelta(days=1)}T00:00",

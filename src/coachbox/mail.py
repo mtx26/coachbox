@@ -6,6 +6,10 @@
   server authenticated it (``authenticated``: its DMARC, or aligned DKIM, verdict).
 - ``.docx`` attachments are read as text (python-docx), tables row by row, empty cells kept so
   that a column stays a day. Message contents are never logged.
+- With a ``cutoff`` (``COACHBOX_SINCE``), a message whose ``Date`` header is earlier is dropped
+  before anything else. The cut is made on that header because IMAP ``SINCE`` only compares
+  days (RFC 3501: time and timezone ignored); the server search is unchanged. A message without
+  ``Date`` is kept (its day is today).
 """
 
 import hashlib
@@ -15,7 +19,7 @@ import logging
 import re
 import ssl
 from dataclasses import dataclass
-from datetime import date, tzinfo
+from datetime import date, datetime, tzinfo
 from email.message import EmailMessage
 from email.parser import BytesParser
 from email.policy import default as default_policy
@@ -94,26 +98,36 @@ def _attachments(message: EmailMessage) -> list[str]:
     return texts
 
 
-def read(raw: bytes, sender: str, trusted_authserv_id: str, today: date, tz: tzinfo) -> Mail | None:
-    """The e-mail ``raw`` if it comes exactly from ``sender`` and the receiving server
-    authenticated it, else None. Its day is that of its ``Date`` header in ``tz`` (Tempo's
-    timezone); without one, ``today``."""
+def read(
+    raw: bytes,
+    sender: str,
+    trusted_authserv_id: str,
+    today: date,
+    tz: tzinfo,
+    cutoff: datetime | None = None,
+) -> Mail | None:
+    """The e-mail ``raw`` if it comes exactly from ``sender``, the receiving server
+    authenticated it and its ``Date`` header is not before ``cutoff``, else None. Its day is
+    that of its ``Date`` header in ``tz`` (Tempo's timezone); without one, ``today``."""
     message = BytesParser(policy=default_policy).parsebytes(raw)
     if not isinstance(message, EmailMessage):
         return None
     if parseaddr(str(message.get("From", "")))[1].casefold() != sender.casefold():
         return None  # the server search is not trusted alone
+    dated = getattr(message.get("Date"), "datetime", None)
+    sent = None if dated is None else dated.astimezone(tz)
+    if cutoff is not None and sent is not None and sent < cutoff:
+        return None
     if not authenticated(message, sender, trusted_authserv_id):
         logger.warning("coach e-mail ignored: sender authentication not proven")
         return None
-    dated = getattr(message.get("Date"), "datetime", None)
     body = message.get_body(preferencelist=("plain", "html"))
     content = "" if body is None else body.get_content()
     parts = [f"Objet : {message.get('Subject', '')}", str(content), *_attachments(message)]
     return Mail(
         str(message.get("Message-ID", "")).strip().strip("<>")
         or hashlib.sha256(raw).hexdigest()[:32],
-        today if dated is None else dated.astimezone(tz).date(),
+        today if sent is None else sent.date(),
         "\n\n".join(parts),
     )
 
@@ -130,15 +144,17 @@ class Mailbox:
         *,
         mailbox: str = "INBOX",
         port: int = 993,
+        cutoff: datetime | None = None,
     ) -> None:
         if "@" not in sender or any(c in sender for c in '"\\\r\n '):
             raise ValueError("the sender must be one plain e-mail address")
         self._host, self._port, self._user, self._password = host, port, user, password
         self._sender, self._authserv, self._mailbox = sender, trusted_authserv_id, mailbox
-        self._tz = tz
+        self._tz, self._cutoff = tz, cutoff
 
     def fetch(self, since: date, today: date) -> list[Mail]:
-        """The sender's authenticated e-mails received since ``since``, oldest first."""
+        """The sender's authenticated e-mails received since ``since`` (a day), none sent
+        before the cutoff, oldest first."""
         mails: list[Mail] = []
         context = ssl.create_default_context()
         with imaplib.IMAP4_SSL(self._host, self._port, ssl_context=context, timeout=60) as imap:
@@ -161,6 +177,6 @@ class Mailbox:
                 status, parts = imap.uid("FETCH", uid.decode(), "(BODY.PEEK[])")
                 raw = next((p[1] for p in parts if isinstance(p, tuple)), None)
                 if status == "OK" and isinstance(raw, bytes):
-                    mail = read(raw, self._sender, self._authserv, today, self._tz)
+                    mail = read(raw, self._sender, self._authserv, today, self._tz, self._cutoff)
                     mails += [] if mail is None else [mail]
         return mails
