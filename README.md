@@ -143,3 +143,8 @@ uv run pytest -q
 
 Les tests n'appellent aucun service réel : réponses de Gemini simulées, API de Tempo simulée
 (`httpx2.MockTransport`), serveur IMAP simulé.
+
+## Licence
+
+Le code source de coachbox est publié sous [licence MIT](LICENSE). Copyright (c) 2026 Matis
+Gillet.
