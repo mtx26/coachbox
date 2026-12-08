@@ -10,7 +10,7 @@
           "verify_ssl": "Vérifier le certificat SSL"
         },
         "data_description": {
-          "url": "Par exemple http://<IP du serveur>:18002. N'exposez jamais coachbox publiquement.",
+          "url": "Par exemple http://192.0.2.10:18002 (IP du serveur). N'exposez jamais coachbox publiquement.",
           "api_token": "Jeton de coachbox pour Home Assistant (secret coachbox_ha_token).",
           "verify_ssl": "À désactiver seulement pour un certificat auto-signé sur un réseau de confiance."
         }
