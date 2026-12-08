@@ -86,6 +86,9 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
         settings.gemini_model,
     )
     stop = threading.Event()
+    # Also with the server: uvicorn calls these handlers back when it stops on a signal.
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
     lock = threading.Lock()  # one pass at a time: the loop's or Lia's (check_mail)
     headers = {"Authorization": f"Bearer {settings.tempo_token.get_secret_value()}"}
     with httpx2.Client(base_url=settings.tempo_url, headers=headers, timeout=60.0) as http:
@@ -104,14 +107,13 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
                 stop.wait(INTERVAL.total_seconds())
 
         if settings.lia_token is None:
-            signal.signal(signal.SIGTERM, lambda *_: stop.set())
-            signal.signal(signal.SIGINT, lambda *_: stop.set())
             loop()
             return
+        token = settings.lia_token.get_secret_value().strip()  # as Lia reads it
+        server = app(build(settings.state_file, run_pass), token)
         passes = threading.Thread(target=loop, name="passes")
         passes.start()
-        server = app(build(settings.state_file, run_pass), settings.lia_token.get_secret_value())
-        try:  # uvicorn handles SIGTERM, then the loop stops
+        try:  # uvicorn stops on SIGTERM, then the loop ends its pass
             uvicorn.run(server, host="0.0.0.0", port=8000, log_level="warning")  # noqa: S104
         finally:
             stop.set()
