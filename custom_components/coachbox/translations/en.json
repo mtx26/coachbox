@@ -1,0 +1,44 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to coachbox",
+        "description": "Enter the internal URL of coachbox and its token for Home Assistant. Home Assistant will notify you of each coach plan that could not be imported.",
+        "data": {
+          "url": "coachbox URL",
+          "api_token": "Token",
+          "verify_ssl": "Verify SSL certificate"
+        },
+        "data_description": {
+          "url": "For example http://<server IP>:18002. Never expose coachbox publicly.",
+          "api_token": "coachbox's token for Home Assistant (secret coachbox_ha_token).",
+          "verify_ssl": "Disable only for a self-signed certificate on a trusted network."
+        }
+      },
+      "reauth_confirm": {
+        "title": "coachbox token rejected",
+        "description": "The token for {url} was rejected. Enter a new token.",
+        "data": {
+          "api_token": "Token"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Cannot reach coachbox.",
+      "invalid_auth": "The token was rejected.",
+      "invalid_url": "Enter an http or https URL."
+    },
+    "abort": {
+      "already_configured": "This coachbox is already configured.",
+      "reauth_successful": "The token was updated."
+    }
+  },
+  "exceptions": {
+    "auth_failed": {
+      "message": "coachbox rejected the token."
+    },
+    "cannot_connect": {
+      "message": "Cannot reach coachbox: {error}"
+    }
+  }
+}

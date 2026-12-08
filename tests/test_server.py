@@ -1,5 +1,6 @@
 """The MCP server for Lia, in process (no network): the coach's sessions and a pass on request."""
 
+import json
 import socket
 import threading
 import time
@@ -87,25 +88,53 @@ def test_check_mail_runs_a_pass_and_says_when_the_planning_changed(tmp_path: Pat
     assert again.meta["lia/changed"] is False
 
 
+HA_TOKEN = "H" * 32
+
+
+def served(path: Path, lia: str | None = TOKEN, ha: str | None = HA_TOKEN) -> Any:
+    return app(build(path, lambda: None), path, lia, ha)
+
+
+def ask(
+    guarded: Any, path: str, authorization: str | None, method: str = "POST"
+) -> list[MutableMapping[str, Any]]:
+    """The messages the app sends back for one request."""
+    headers = [(b"authorization", authorization.encode())] if authorization else []
+    scope = {"type": "http", "method": method, "path": path, "headers": headers}
+    sent: list[MutableMapping[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: MutableMapping[str, Any]) -> None:
+        sent.append(message)
+
+    anyio.run(guarded, scope, receive, send)
+    return sent
+
+
 def test_only_lia_s_token_opens_the_server(tmp_path: Path) -> None:
-    guarded = app(build(tmp_path / "state.json", lambda: None), TOKEN)
+    guarded = served(tmp_path / "state.json")
+    for authorization in (None, "Bearer wrong", f"Bearer {HA_TOKEN}"):
+        assert ask(guarded, "/mcp", authorization)[0]["status"] == 401
+    without = served(tmp_path / "state.json", lia=None)
+    assert ask(without, "/mcp", "Bearer ")[0]["status"] == 401
 
-    async def status(authorization: bytes | None) -> int:
-        headers = [(b"authorization", authorization)] if authorization else []
-        scope = {"type": "http", "method": "POST", "path": "/mcp", "headers": headers}
-        sent: list[MutableMapping[str, Any]] = []
 
-        async def receive() -> dict[str, Any]:
-            return {"type": "http.request", "body": b"", "more_body": False}
-
-        async def send(message: MutableMapping[str, Any]) -> None:
-            sent.append(message)
-
-        await guarded(scope, receive, send)
-        return int(sent[0]["status"])
-
-    assert anyio.run(status, None) == 401
-    assert anyio.run(status, b"Bearer wrong") == 401
+def test_home_assistant_reads_the_problems_with_its_own_token(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    State(problems={"m1#2": "la séance « Côtes » n'a ni jour ni semaine claire"}).save(path)
+    guarded = served(path)
+    sent = ask(guarded, "/v1/problems", f"Bearer {HA_TOKEN}", "GET")
+    assert sent[0]["status"] == 200
+    assert json.loads(sent[1]["body"]) == {
+        "problems": {"m1#2": "la séance « Côtes » n'a ni jour ni semaine claire"}
+    }
+    assert ask(guarded, "/v1/problems", f"Bearer {HA_TOKEN}")[0]["status"] == 405
+    for authorization in (None, f"Bearer {TOKEN}"):
+        assert ask(guarded, "/v1/problems", authorization, "GET")[0]["status"] == 401
+    without = served(path, ha=None)
+    assert ask(without, "/v1/problems", "Bearer ", "GET")[0]["status"] == 401
 
 
 def test_lia_reaches_the_server_over_http_with_its_token(tmp_path: Path) -> None:
@@ -115,7 +144,7 @@ def test_lia_reaches_the_server_over_http_with_its_token(tmp_path: Path) -> None
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    config = uvicorn.Config(app(build(path, lambda: None), TOKEN), port=port, log_level="error")
+    config = uvicorn.Config(served(path), port=port, log_level="error")
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run)
     thread.start()

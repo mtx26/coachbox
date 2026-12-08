@@ -1,0 +1,44 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connexion à coachbox",
+        "description": "Saisissez l'URL interne de coachbox et son jeton pour Home Assistant. Home Assistant vous notifiera chaque plan du coach qui n'a pas pu être importé.",
+        "data": {
+          "url": "URL de coachbox",
+          "api_token": "Jeton",
+          "verify_ssl": "Vérifier le certificat SSL"
+        },
+        "data_description": {
+          "url": "Par exemple http://<IP du serveur>:18002. N'exposez jamais coachbox publiquement.",
+          "api_token": "Jeton de coachbox pour Home Assistant (secret coachbox_ha_token).",
+          "verify_ssl": "À désactiver seulement pour un certificat auto-signé sur un réseau de confiance."
+        }
+      },
+      "reauth_confirm": {
+        "title": "Jeton de coachbox refusé",
+        "description": "Le jeton de {url} a été refusé. Saisissez un nouveau jeton.",
+        "data": {
+          "api_token": "Jeton"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "coachbox est injoignable.",
+      "invalid_auth": "Le jeton a été refusé.",
+      "invalid_url": "Saisissez une URL http ou https."
+    },
+    "abort": {
+      "already_configured": "Ce coachbox est déjà configuré.",
+      "reauth_successful": "Le jeton a été mis à jour."
+    }
+  },
+  "exceptions": {
+    "auth_failed": {
+      "message": "coachbox a refusé le jeton."
+    },
+    "cannot_connect": {
+      "message": "coachbox est injoignable : {error}"
+    }
+  }
+}

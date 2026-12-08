@@ -72,3 +72,42 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=coachbox
           cache-to: type=gha,mode=max,scope=coachbox
+
+  hassfest:
+    name: hassfest (coachbox integration)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: home-assistant/actions/hassfest@master
+
+  hacs:
+    name: HACS (coachbox integration)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: hacs/action@main
+        with:
+          category: integration
+          # Installed as a HACS custom repository: no GitHub topics, no default-store check.
+          ignore: "topics brands"
+
+  integration:
+    name: coachbox integration (lint, types, tests)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: homeassistant
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv python install 3.13
+      - run: uv sync --frozen
+      - run: uv run --frozen ruff check . ../custom_components
+      - run: uv run --frozen ruff format --check . ../custom_components
+      - run: uv run --frozen mypy
+      - run: uv run --frozen pytest -q
+      - name: A vX.Y.Z tag is the version of the service and of the integration
+        if: startsWith(github.ref, 'refs/tags/v')
+        working-directory: .
+        run: |
+          test "v$(jq -r .version custom_components/coachbox/manifest.json)" = "$GITHUB_REF_NAME"
+          grep -qx "version = \"${GITHUB_REF_NAME#v}\"" pyproject.toml

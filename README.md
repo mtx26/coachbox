@@ -79,7 +79,33 @@ relancer la lecture de la boîte.
   fois) ; le résultat donne le nombre de nouveaux e-mails lus et les séances, et son `_meta`
   `lia/changed` dit si ce que Tempo a reçu a changé.
 
-Sans ce secret, rien n'est servi : les passes seulement, comme avant.
+Sans ce secret, `/mcp` refuse tout.
+
+## Home Assistant
+
+Le plan du coach qui n'a pas pu être importé est notifié dans Home Assistant, en français, par
+l'intégration `coachbox` de ce dépôt (HACS, dépôt personnalisé, catégorie *Intégration*).
+coachbox garde dans son état ce qui n'a pas atteint le planning et pourquoi (`problems`) :
+
+- un e-mail que Gemini n'a pas pu lire (« E-mail du coach du 20/11 « objet » : Gemini n'a pas
+  pu le lire (…) ») ; le problème disparaît quand l'e-mail est lu à une passe suivante ;
+- une séance sans jour ni semaine claire, qui n'est pas envoyée ;
+- une séance que Tempo a refusée, avec sa raison ; le problème disparaît quand Tempo
+  l'accepte ou que le coach l'annule ;
+- une annulation que Tempo a refusée, avec sa raison.
+
+Avec le secret `coachbox_ha_token`, coachbox sert ces problèmes sur le port 8000
+(`GET /v1/problems`, jeton `Bearer` de Home Assistant, sans autre accès). L'intégration les
+lit toutes les 5 minutes et crée une notification persistante par nouveau problème ; un
+problème qui disparaît retire sa notification. Les problèmes déjà notifiés sont enregistrés
+dans Home Assistant : une notification fermée ne revient pas, même après un redémarrage.
+Configuration : l'URL de coachbox (p. ex. `http://<IP du serveur>:18002`, le port que la pile
+publie pour Home Assistant) et le jeton `coachbox_ha_token`. Un jeton refusé demande une
+nouvelle authentification.
+
+Une séance passée, non envoyée par conception, n'est pas un problème. Un e-mail de l'adresse
+du coach que le serveur de réception n'a pas authentifié n'est pas notifié (seulement
+journalisé) : coachbox ne sait pas qu'il venait du coach.
 
 ## Configuration
 
@@ -95,7 +121,8 @@ dans `/run/secrets/<nom>`.
 | `COACHBOX_AUTHSERV_ID` | `authserv-id` du serveur de réception de l'utilisateur, premier mot de son en-tête `Authentication-Results` (`mx.google.com` pour Gmail) : seul son verdict est cru. |
 | `COACHBOX_TEMPO_URL` | API de Tempo, p. ex. `http://api:8000` dans la pile de Tempo. |
 | secret `coachbox_tempo_token` | Jeton d'API de Tempo (son secret `tempo_api_token`). |
-| secret `coachbox_lia_token` | Facultatif : jeton de Lia (son secret `lia_coachbox_token`) ; réglé, coachbox sert Lia (ci-dessous). |
+| secret `coachbox_lia_token` | Facultatif : jeton de Lia (son secret `lia_coachbox_token`) ; réglé, coachbox sert Lia (ci-dessus). |
+| secret `coachbox_ha_token` | Facultatif : jeton de l'intégration Home Assistant ; réglé, coachbox lui sert les problèmes (ci-dessus). Sans aucun des deux jetons, aucun serveur : les passes seulement. |
 | `COACHBOX_VERTEX_PROJECT_ID`, `COACHBOX_VERTEX_REGION` | Projet Google Cloud et région Vertex AI (`global` par défaut). |
 | secret `coachbox_gcp_credentials` | Clé JSON d'un compte de service avec le rôle Vertex AI User (chemin : `COACHBOX_GCP_CREDENTIALS_FILE`). |
 | `COACHBOX_GEMINI_MODEL` | Modèle Gemini (`gemini-3.5-flash-lite` par défaut, celui de Tempo). |
@@ -113,7 +140,11 @@ s'arrête au démarrage en le nommant.
   après les contrôles, sur `main` (`latest`, `sha-<court>`) et sur une étiquette `vX.Y.Z`.
   Utilisateur non root (uid 10003), prévue pour une racine en lecture seule : seul le volume
   `/state` est écrit (`read_only: true` et un volume nommé sur `/state` dans la pile).
-- Réseau : sortie Internet (IMAP, Vertex AI) et accès à l'API de Tempo. Aucun port publié.
+- Réseau : sortie Internet (IMAP, Vertex AI) et accès à l'API de Tempo. Port 8000 (avec un
+  jeton) : Lia par le réseau de la pile, Home Assistant par le port que la pile publie.
+- Versions : une étiquette `vX.Y.Z` est à la fois celle de l'image et celle de l'intégration
+  (la CI vérifie `pyproject.toml` et `custom_components/coachbox/manifest.json`) ; la release
+  GitHub du même nom est la version que HACS propose.
 - Journaux : une ligne par e-mail lu (identifiant, nombre de séances), par élément envoyé
   (résultat de Tempo : `created`, `updated`, `unchanged`, `proposed`) et par refus ou attente
   (raison). Jamais le contenu d'un e-mail.
@@ -155,6 +186,14 @@ Python 3.13 et [uv](https://docs.astral.sh/uv/) :
 uv sync
 uv run ruff format --check . && uv run ruff check . && uv run mypy src tests
 uv run pytest -q
+```
+
+L'intégration Home Assistant (sous Linux ou WSL), depuis `homeassistant/` :
+
+```bash
+uv sync
+uv run ruff format --check . ../custom_components && uv run ruff check . ../custom_components
+uv run mypy && uv run pytest -q
 ```
 
 Les tests n'appellent aucun service réel : réponses de Gemini simulées, API de Tempo simulée

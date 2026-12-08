@@ -1,5 +1,6 @@
 """coachbox process: one pass every 30 minutes until SIGTERM (``python -m coachbox``), and,
-with Lia's token, the MCP server for Lia on port 8000 (``coachbox.server``).
+with Lia's or Home Assistant's token, the HTTP server on port 8000 (``coachbox.server``): the
+MCP server for Lia, the problems for Home Assistant.
 
 Configuration: environment variables ``COACHBOX_*`` and Docker secrets mounted in
 ``/run/secrets`` (file ``coachbox_<field>``), README « Configuration ».
@@ -59,8 +60,10 @@ class Settings(BaseSettings):
     an e-mail."""
     state_file: Path = Path("/state/state.json")
     lia_token: SecretStr | None = None
-    """Docker secret ``coachbox_lia_token``, optional: Lia's token for the MCP server (not set:
-    no server, the passes only)."""
+    """Docker secret ``coachbox_lia_token``, optional: Lia's token for the MCP server."""
+    ha_token: SecretStr | None = None
+    """Docker secret ``coachbox_ha_token``, optional: the token of coachbox's Home Assistant
+    integration (``GET /v1/problems``). Neither token set: no server, the passes only."""
     since: AwareDatetime | None = None
     """Optional, ISO 8601 with its offset: an e-mail sent before (``Date`` header) is never
     read, e.g. the deployment of the Tempo that stopped reading them (README « Passage depuis
@@ -106,11 +109,14 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
                     logger.exception("pass failed")
                 stop.wait(INTERVAL.total_seconds())
 
-        if settings.lia_token is None:
+        lia, ha = (
+            (secret.get_secret_value().strip() or None) if secret else None  # as clients read it
+            for secret in (settings.lia_token, settings.ha_token)
+        )
+        if lia is None and ha is None:
             loop()
             return
-        token = settings.lia_token.get_secret_value().strip()  # as Lia reads it
-        server = app(build(settings.state_file, run_pass), token)
+        server = app(build(settings.state_file, run_pass), settings.state_file, lia, ha)
         passes = threading.Thread(target=loop, name="passes")
         passes.start()
         try:  # uvicorn stops on SIGTERM, then the loop ends its pass

@@ -4,6 +4,10 @@ Two tools: ``coach_sessions`` reads the sessions the coach's e-mails describe (t
 ``check_mail`` runs a pass at once (the same pass as every 30 minutes, never two at a time).
 A pass that changed what Tempo has says so in its result's ``_meta`` (``lia/changed``).
 Served at ``/mcp`` with a bearer token (Docker secret ``coachbox_lia_token``).
+
+The same HTTP app serves ``GET /v1/problems`` to coachbox's Home Assistant integration, with its
+own bearer token (Docker secret ``coachbox_ha_token``): what the coach sent that did not reach
+the planning, and why (``State.problems``), which Home Assistant notifies.
 """
 
 import hmac
@@ -67,18 +71,36 @@ def build(state_file: Path, run_pass: Callable[[], None]) -> MCPServer:
     return server
 
 
-def app(server: MCPServer, token: str) -> ASGIApp:
-    """The server's HTTP app (``/mcp``), only for the bearer ``token``."""
+PROBLEMS_PATH = "/v1/problems"
+
+
+def app(
+    server: MCPServer, state_file: Path, lia_token: str | None, ha_token: str | None
+) -> ASGIApp:
+    """The HTTP app: ``/mcp`` only for Lia's bearer token, ``GET /v1/problems`` only for Home
+    Assistant's (a token not set opens nothing)."""
     inner = server.streamable_http_app(host="0.0.0.0")  # noqa: S104 - in the stack's network
-    expected = f"Bearer {token}".encode()
 
-    async def guarded(scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http":
-            given = dict(scope["headers"]).get(b"authorization", b"")
-            if not hmac.compare_digest(given, expected):
-                await send({"type": "http.response.start", "status": 401, "headers": []})
-                await send({"type": "http.response.body", "body": b""})
-                return
-        await inner(scope, receive, send)
+    async def respond(send: Send, status: int, body: bytes = b"") -> None:
+        headers = [(b"content-type", b"application/json")] if body else []
+        await send({"type": "http.response.start", "status": status, "headers": headers})
+        await send({"type": "http.response.body", "body": body})
 
-    return guarded
+    async def routed(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await inner(scope, receive, send)
+            return
+        problems = scope["path"] == PROBLEMS_PATH
+        token = ha_token if problems else lia_token
+        given = dict(scope["headers"]).get(b"authorization", b"")
+        if token is None or not hmac.compare_digest(given, f"Bearer {token}".encode()):
+            await respond(send, 401)
+        elif not problems:
+            await inner(scope, receive, send)
+        elif scope["method"] != "GET":
+            await respond(send, 405)
+        else:
+            found = State.load(state_file).problems
+            await respond(send, 200, json.dumps({"problems": found}).encode())
+
+    return routed

@@ -90,8 +90,10 @@ class Box:
         assert (since, today) == (date(2026, 11, 6), TODAY)
         return self.mails
 
-    def receive(self, id_: str, *answers: str | Exception, text: str = "") -> None:
-        self.mails.append(Mail(id_, TODAY, text))
+    def receive(
+        self, id_: str, *answers: str | Exception, text: str = "", subject: str = "Plan"
+    ) -> None:
+        self.mails.append(Mail(id_, TODAY, text, subject))
         self.models.answers += answers
 
     def run(self) -> list[tuple[str, dict[str, Any]]]:
@@ -379,3 +381,60 @@ def test_a_session_whose_day_is_past_is_not_sent(box: Box) -> None:
             ),
         )
     ]
+
+
+def problems(box: Box) -> dict[str, str]:
+    return State.load(box.path).problems
+
+
+def test_an_unread_e_mail_is_a_problem_until_it_is_read(box: Box) -> None:
+    box.receive("m1", "", answer(session("Footing", "2026-11-25")), subject="Semaine 48")
+    box.run()
+    assert problems(box) == {
+        "m1": "E-mail du coach du 20/11 « Semaine 48 » : Gemini n'a pas pu le lire (Gemini: no "
+        "answer (declined or empty)). Il sera relu à la prochaine passe ; les e-mails suivants "
+        "attendent."
+    }
+    box.run()
+    assert problems(box) == {}
+
+
+def test_a_session_without_a_day_is_a_problem(box: Box) -> None:
+    box.receive("m1", answer(session("Footing", "2026-11-25"), session("Côtes", None)))
+    box.run()
+    assert problems(box) == {
+        "m1#2": "E-mail du coach du 20/11 « Plan » : la séance « Côtes » n'a ni jour ni semaine "
+        "claire ; elle n'est pas envoyée au planning."
+    }
+
+
+def test_a_refusal_is_a_problem_until_the_session_is_accepted_or_removed(box: Box) -> None:
+    box.receive("m1", answer(session("Footing", "2026-11-24"), session("Sortie", "2026-11-26")))
+    box.api.refused["m1#1"] = "fenêtre plus courte que la durée"
+    box.api.refused["m1#2"] = "élément verrouillé"
+    box.run()
+    assert problems(box) == {
+        "m1#1": "Séance du coach « Footing » (24/11) : le planning l'a refusée "
+        "(fenêtre plus courte que la durée).",
+        "m1#2": "Séance du coach « Sortie » (26/11) : le planning l'a refusée "
+        "(élément verrouillé).",
+    }
+    box.api.refused.clear()
+    box.receive(
+        "m2",
+        answer(session("Footing", "2026-11-25", replaces="m1#1"), cancelled=("m1#2",)),
+    )
+    box.run()
+    assert problems(box) == {}
+
+
+def test_a_refused_removal_is_a_problem(box: Box) -> None:
+    box.receive("m1", answer(session("Footing", "2026-11-25")))
+    box.run()
+    box.api.refused["m1#1"] = "élément terminé"
+    box.receive("m2", answer(cancelled=("m1#1",)))
+    box.run()
+    assert problems(box) == {
+        "m1#1": "Séance du coach « Footing » : le planning a refusé de la retirer "
+        "(élément terminé)."
+    }

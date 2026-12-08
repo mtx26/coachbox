@@ -1,0 +1,41 @@
+[project]
+name = "coachbox-homeassistant"
+version = "0.3.0"
+description = "Development environment for the coachbox Home Assistant integration (not a package)"
+requires-python = ">=3.13.2,<3.14"
+
+[dependency-groups]
+dev = [
+    "pytest-homeassistant-custom-component",
+    "ruff>=0.9",
+    "mypy>=1.15",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# custom_components/ is at the root of the repository (where HACS looks for it).
+pythonpath = [".."]
+asyncio_mode = "auto"
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+files = ["../custom_components/coachbox"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "SIM", "RUF", "ASYNC"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["custom_components"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106"]
+
+[tool.uv]
+# lru-dict 1.3.0 (pinned by HA) has no cp313 Windows wheel; 1.4.1 lets `uv sync` work on
+# Windows for ruff/mypy. Tests still need Linux/WSL (Home Assistant imports fcntl).
+override-dependencies = ["lru-dict>=1.4.1"]

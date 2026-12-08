@@ -43,6 +43,8 @@ class Mail:
     (« demain », « mercredi »)."""
     text: str
     """Subject, body and the text of its ``.docx`` attachments."""
+    subject: str
+    """Its subject: how the user recognises it in a notification."""
 
 
 def authenticated(message: EmailMessage, sender: str, trusted_authserv_id: str) -> bool:
@@ -123,12 +125,14 @@ def read(
         return None
     body = message.get_body(preferencelist=("plain", "html"))
     content = "" if body is None else body.get_content()
-    parts = [f"Objet : {message.get('Subject', '')}", str(content), *_attachments(message)]
+    subject = str(message.get("Subject", ""))
+    parts = [f"Objet : {subject}", str(content), *_attachments(message)]
     return Mail(
         str(message.get("Message-ID", "")).strip().strip("<>")
         or hashlib.sha256(raw).hexdigest()[:32],
         today if sent is None else sent.date(),
         "\n\n".join(parts),
+        subject,
     )
 
 

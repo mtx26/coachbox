@@ -6,7 +6,11 @@ The state (a JSON file in the service's volume) keeps:
 - ``sessions``: the coach's sessions as his e-mails now describe them, by external id
   (``<Message-ID>#<number in the e-mail>``; a correction keeps the id, a cancellation removes
   it);
-- ``sent``: per external id, the last element sent to Tempo and whether Tempo has it.
+- ``sent``: per external id, the last element sent to Tempo and whether Tempo has it;
+- ``problems``: what the coach sent that did not reach the planning, in French for the user
+  (Home Assistant notifies them): an e-mail Gemini could not read (until it is read), a session
+  without a clear day or week, a session Tempo refused (until it accepts it or the session is
+  removed) or refused to remove.
 
 Tempo receives what differs: a new or changed element (``create_event``), a removed one
 (``delete_event``). Tempo unavailable: the rest waits for the next pass. A refusal (422) is
@@ -45,6 +49,8 @@ class State(BaseModel):
     read: list[str] = []
     sessions: dict[str, Session] = {}
     sent: dict[str, Sent] = {}
+    problems: dict[str, str] = {}
+    """By e-mail (``<Message-ID>``) or session (external id): why it is not in the planning."""
 
     @classmethod
     def load(cls, path: Path) -> "State":
@@ -59,6 +65,16 @@ class State(BaseModel):
 
 class Mailbox(Protocol):
     def fetch(self, since: date, today: date) -> list[Mail]: ...
+
+
+def _mail(mail: Mail) -> str:
+    return f"E-mail du coach du {mail.sent:%d/%m} « {mail.subject} »"
+
+
+def _session(session: Session) -> str:
+    when = session.day or session.week
+    week = "semaine du " if session.day is None else ""
+    return f"Séance du coach « {session.title} » ({week}{when:%d/%m})"
 
 
 def read(state: State, mail: Mail, gemini: Gemini) -> None:
@@ -76,11 +92,16 @@ def read(state: State, mail: Mail, gemini: Gemini) -> None:
     for number, session in enumerate(reading.sessions, start=1):
         if session.day is None and (session.week is None or session.kind == "race"):
             logger.warning("coach session without a clear day (or week), not sent: %s", mail.id)
+            state.problems[f"{mail.id}#{number}"] = (
+                f"{_mail(mail)} : la séance « {session.title} » n'a ni jour ni semaine claire ; "
+                "elle n'est pas envoyée au planning."
+            )
             continue
         state.sessions[session.replaces or f"{mail.id}#{number}"] = session.model_copy(
             update={"replaces": None}
         )
     state.read.append(mail.id)
+    state.problems.pop(mail.id, None)
     logger.info(
         "coach e-mail read: %s (%d session(s), %d cancelled)",
         mail.id,
@@ -93,12 +114,17 @@ def deliver(state: State, tempo: Tempo, today: date, save: Callable[[], None]) -
     """Bring Tempo up to date with ``state.sessions``, saving after each answer of Tempo
     (``TempoUnavailableError``: the rest waits)."""
     for ref in [ref for ref in state.sent if ref not in state.sessions]:
+        state.problems.pop(ref, None)
         if state.sent[ref].known:
             try:
                 tempo.delete(ref)
                 logger.info("coach session removed from Tempo: %s", ref)
             except RefusedError as exc:
                 logger.warning("Tempo refused to remove %s: %s", ref, exc)
+                title = state.sent[ref].element.get("title")
+                state.problems[ref] = (
+                    f"Séance du coach « {title} » : le planning a refusé de la retirer ({exc})."
+                )
         del state.sent[ref]
         save()
     dated = sorted((s.day, ref) for ref, s in state.sessions.items() if s.day is not None)
@@ -127,9 +153,11 @@ def deliver(state: State, tempo: Tempo, today: date, save: Callable[[], None]) -
         try:
             logger.info("coach session %s: %s", ref, tempo.create(element))
             known = True
+            state.problems.pop(ref, None)
         except RefusedError as exc:
             logger.warning("Tempo refused %s: %s", ref, exc)
             known = previous is not None and previous.known
+            state.problems[ref] = f"{_session(session)} : le planning l'a refusée ({exc})."
         state.sent[ref] = Sent(element=element, known=known)
         save()
 
@@ -144,6 +172,11 @@ def run_once(mailbox: Mailbox, gemini: Gemini, tempo: Tempo, path: Path, today: 
             read(state, mail, gemini)
         except GeminiUnavailableError as exc:
             logger.warning("%s: the e-mail waits for the next pass", exc)
+            state.problems[mail.id] = (
+                f"{_mail(mail)} : Gemini n'a pas pu le lire ({exc}). Il sera relu à la prochaine "
+                "passe ; les e-mails suivants attendent."
+            )
+            state.save(path)
             break
         state.save(path)
     try:
