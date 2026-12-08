@@ -5,8 +5,9 @@ What did not reach it (an e-mail Gemini could not read, a session without a clea
 session the planning refused) is listed by coachbox with the reason, in French
 (``GET /v1/problems``). Each new problem becomes one persistent notification; a problem that
 coachbox no longer lists (the e-mail was read later, the session accepted) dismisses its
-notification. The problems already notified are stored, so a dismissed notification does not
-come back after a restart.
+notification. The problems already notified are stored with their message, so a dismissed
+notification does not come back after a restart, and a new reason for the same problem is
+notified again.
 """
 
 from __future__ import annotations
@@ -52,7 +53,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: CoachboxConfigEntry) -> 
         entry.data.get(CONF_VERIFY_SSL, True),
     )
     store: Store[dict[str, Any]] = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}")
-    notified: set[str] = set((await store.async_load() or {}).get("notified", []))
+    # Each problem notified, with its message: a new reason for the same one is notified again.
+    notified: dict[str, str] = dict((await store.async_load() or {}).get("notified", {}))
 
     async def update() -> dict[str, str]:
         try:
@@ -83,16 +85,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: CoachboxConfigEntry) -> 
             return
         problems = coordinator.data
         for problem, message in problems.items():
-            if problem not in notified:
+            if notified.get(problem) != message:
                 persistent_notification.async_create(
                     hass, message, title=TITLE, notification_id=notification_id(problem)
                 )
-        for problem in notified - problems.keys():
+        for problem in notified.keys() - problems.keys():
             persistent_notification.async_dismiss(hass, notification_id(problem))
-        if notified != problems.keys():
+        if notified != problems:
             notified.clear()
             notified.update(problems)
-            store.async_delay_save(lambda: {"notified": sorted(notified)}, 1)
+            store.async_delay_save(lambda: {"notified": notified}, 1)
 
     await coordinator.async_config_entry_first_refresh()
     entry.async_on_unload(coordinator.async_add_listener(notify))

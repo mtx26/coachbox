@@ -55,6 +55,11 @@ async def test_each_problem_is_notified_once_then_dismissed_when_solved(
     await answer(hass, aioclient_mock, freezer, **{"<m1>#2": NO_DAY, "m2#1": REFUSED})
     assert list(shown(hass)) == [notification_id("m2#1")]  # the dismissed one stays dismissed
 
+    persistent_notification.async_dismiss(hass, notification_id("m2#1"))
+    again = REFUSED.replace("élément verrouillé", "fenêtre trop courte")  # changed, refused again
+    await answer(hass, aioclient_mock, freezer, **{"<m1>#2": NO_DAY, "m2#1": again})
+    assert shown(hass)[notification_id("m2#1")]["message"] == again
+
     await answer(hass, aioclient_mock, freezer, **{"<m1>#2": NO_DAY})  # m2#1 accepted since
     assert shown(hass) == {}
 

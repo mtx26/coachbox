@@ -15,7 +15,7 @@ from coachbox import coach
 from coachbox.coach import Reading
 from coachbox.gemini import Gemini
 from coachbox.mail import Mail
-from coachbox.service import State, run_once
+from coachbox.service import State, deliver, run_once
 from coachbox.tempo import Tempo
 
 TODAY = date(2026, 11, 20)  # a Friday
@@ -391,20 +391,28 @@ def test_an_unread_e_mail_is_a_problem_until_it_is_read(box: Box) -> None:
     box.receive("m1", "", answer(session("Footing", "2026-11-25")), subject="Semaine 48")
     box.run()
     assert problems(box) == {
-        "m1": "E-mail du coach du 20/11 « Semaine 48 » : Gemini n'a pas pu le lire (Gemini: no "
-        "answer (declined or empty)). Il sera relu à la prochaine passe ; les e-mails suivants "
-        "attendent."
+        "m1": "E-mail du coach du 20/11 « Semaine 48 » : Gemini n'a pas pu le lire. Il sera relu "
+        "à la prochaine passe (tant qu'il a moins de 14 jours) ; les e-mails suivants attendent."
     }
     box.run()
     assert problems(box) == {}
 
 
 def test_a_session_without_a_day_is_a_problem(box: Box) -> None:
-    box.receive("m1", answer(session("Footing", "2026-11-25"), session("Côtes", None)))
+    box.receive(
+        "m1",
+        answer(
+            session("Footing", "2026-11-25"),
+            session("Côtes", None),
+            session("Cross", None, kind="race", week="2026-11-26"),
+        ),
+    )
     box.run()
     assert problems(box) == {
         "m1#2": "E-mail du coach du 20/11 « Plan » : la séance « Côtes » n'a ni jour ni semaine "
-        "claire ; elle n'est pas envoyée au planning."
+        "claire ; elle n'est pas envoyée au planning.",
+        "m1#3": "E-mail du coach du 20/11 « Plan » : la séance « Cross » n'a pas de jour clair ; "
+        "elle n'est pas envoyée au planning.",
     }
 
 
@@ -438,3 +446,26 @@ def test_a_refused_removal_is_a_problem(box: Box) -> None:
         "m1#1": "Séance du coach « Footing » : le planning a refusé de la retirer "
         "(élément terminé)."
     }
+
+
+def test_a_refused_change_keeps_the_former_version(box: Box) -> None:
+    box.receive("m1", answer(session("Footing", "2026-11-24")))
+    box.run()
+    box.api.refused["m1#1"] = "élément verrouillé"
+    box.receive("m2", answer(session("Footing", "2026-11-25", replaces="m1#1")))
+    box.run()
+    assert problems(box) == {
+        "m1#1": "Séance du coach « Footing » (25/11) : le planning a refusé sa modification "
+        "(élément verrouillé) ; il garde la version d'avant."
+    }
+
+
+def test_a_refused_session_whose_day_is_past_is_no_longer_a_problem(box: Box) -> None:
+    box.receive("m1", answer(session("Footing", "2026-11-24")))
+    box.api.refused["m1#1"] = "fenêtre trop courte"
+    box.run()
+    assert list(problems(box)) == ["m1#1"]
+    state = State.load(box.path)
+    with httpx2.Client(base_url="http://tempo", transport=httpx2.MockTransport(box.api)) as http:
+        deliver(state, Tempo(http), date(2026, 11, 25), lambda: state.save(box.path))
+    assert problems(box) == {}

@@ -42,7 +42,7 @@ jobs:
 
   image:
     name: Image ghcr.io/mtx26/coachbox
-    needs: checks
+    needs: [checks, integration, hassfest, hacs]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:

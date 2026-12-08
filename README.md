@@ -103,7 +103,10 @@ Configuration : l'URL de coachbox (p. ex. `http://<IP du serveur>:18002`, le por
 publie pour Home Assistant) et le jeton `coachbox_ha_token`. Un jeton refusé demande une
 nouvelle authentification.
 
-Une séance passée, non envoyée par conception, n'est pas un problème. Un e-mail de l'adresse
+Un problème sans suite possible (séance sans jour, annulation refusée) reste listé : il n'est
+notifié qu'une fois. Une nouvelle raison pour le même problème est notifiée à nouveau. Une séance
+passée, non envoyée par conception, n'est pas un problème (celui d'une séance refusée disparaît
+quand son jour est passé). Un e-mail de l'adresse
 du coach que le serveur de réception n'a pas authentifié n'est pas notifié (seulement
 journalisé) : coachbox ne sait pas qu'il venait du coach.
 
@@ -122,7 +125,7 @@ dans `/run/secrets/<nom>`.
 | `COACHBOX_TEMPO_URL` | API de Tempo, p. ex. `http://api:8000` dans la pile de Tempo. |
 | secret `coachbox_tempo_token` | Jeton d'API de Tempo (son secret `tempo_api_token`). |
 | secret `coachbox_lia_token` | Facultatif : jeton de Lia (son secret `lia_coachbox_token`) ; réglé, coachbox sert Lia (ci-dessus). |
-| secret `coachbox_ha_token` | Facultatif : jeton de l'intégration Home Assistant ; réglé, coachbox lui sert les problèmes (ci-dessus). Sans aucun des deux jetons, aucun serveur : les passes seulement. |
+| secret `coachbox_ha_token` | Facultatif : jeton de l'intégration Home Assistant ; réglé, coachbox lui sert les problèmes (ci-dessus). Sans aucun des deux jetons (ou avec des secrets vides), aucun serveur : les passes seulement. |
 | `COACHBOX_VERTEX_PROJECT_ID`, `COACHBOX_VERTEX_REGION` | Projet Google Cloud et région Vertex AI (`global` par défaut). |
 | secret `coachbox_gcp_credentials` | Clé JSON d'un compte de service avec le rôle Vertex AI User (chemin : `COACHBOX_GCP_CREDENTIALS_FILE`). |
 | `COACHBOX_GEMINI_MODEL` | Modèle Gemini (`gemini-3.5-flash-lite` par défaut, celui de Tempo). |

@@ -92,9 +92,10 @@ def read(state: State, mail: Mail, gemini: Gemini) -> None:
     for number, session in enumerate(reading.sessions, start=1):
         if session.day is None and (session.week is None or session.kind == "race"):
             logger.warning("coach session without a clear day (or week), not sent: %s", mail.id)
+            missing = "pas de jour clair" if session.kind == "race" else "ni jour ni semaine claire"
             state.problems[f"{mail.id}#{number}"] = (
-                f"{_mail(mail)} : la séance « {session.title} » n'a ni jour ni semaine claire ; "
-                "elle n'est pas envoyée au planning."
+                f"{_mail(mail)} : la séance « {session.title} » n'a {missing} ; elle n'est pas "
+                "envoyée au planning."
             )
             continue
         state.sessions[session.replaces or f"{mail.id}#{number}"] = session.model_copy(
@@ -131,13 +132,16 @@ def deliver(state: State, tempo: Tempo, today: date, save: Callable[[], None]) -
     weekly = [(s.week, ref) for ref, s in state.sessions.items() if s.day is None and s.week]
     for day, ref in dated + weekly:
         session = state.sessions[ref]
+        past = (
+            coach.monday(day) + timedelta(days=7) <= today if session.day is None else day < today
+        )
+        if past:  # not sent, by design: no longer a problem either
+            if state.problems.pop(ref, None) is not None:
+                save()
+            continue
         if session.day is None:  # a training of the week the coach states
-            if coach.monday(day) + timedelta(days=7) <= today:
-                continue
             after: list[str] = []
         else:
-            if day < today:
-                continue
             after = [
                 other
                 for earlier, other in dated
@@ -157,7 +161,12 @@ def deliver(state: State, tempo: Tempo, today: date, save: Callable[[], None]) -
         except RefusedError as exc:
             logger.warning("Tempo refused %s: %s", ref, exc)
             known = previous is not None and previous.known
-            state.problems[ref] = f"{_session(session)} : le planning l'a refusée ({exc})."
+            state.problems[ref] = (
+                f"{_session(session)} : le planning a refusé sa modification ({exc}) ; il garde "
+                "la version d'avant."
+                if known
+                else f"{_session(session)} : le planning l'a refusée ({exc})."
+            )
         state.sent[ref] = Sent(element=element, known=known)
         save()
 
@@ -173,8 +182,8 @@ def run_once(mailbox: Mailbox, gemini: Gemini, tempo: Tempo, path: Path, today: 
         except GeminiUnavailableError as exc:
             logger.warning("%s: the e-mail waits for the next pass", exc)
             state.problems[mail.id] = (
-                f"{_mail(mail)} : Gemini n'a pas pu le lire ({exc}). Il sera relu à la prochaine "
-                "passe ; les e-mails suivants attendent."
+                f"{_mail(mail)} : Gemini n'a pas pu le lire. Il sera relu à la prochaine passe "
+                "(tant qu'il a moins de 14 jours) ; les e-mails suivants attendent."
             )
             state.save(path)
             break
