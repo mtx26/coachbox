@@ -66,6 +66,21 @@ Une passe toutes les 30 minutes (`python -m coachbox`) :
 L'état (e-mails lus, séances du coach, éléments envoyés) est un fichier JSON,
 `COACHBOX_STATE_FILE` (`/state/state.json`), réécrit en entier puis renommé à chaque étape.
 
+## Lia
+
+Avec le secret `coachbox_lia_token`, coachbox sert aussi un serveur MCP à Lia, l'assistant de
+la maison ([maison](https://github.com/mtx26/maison)), sur le port 8000 (`/mcp`, Streamable
+HTTP, jeton `Bearer`, sans autre accès) : la conversation peut lire ce que le coach a envoyé et
+relancer la lecture de la boîte.
+
+- `coach_sessions` : les séances que décrivent les e-mails du coach (jour ou semaine, heure,
+  durée, contenu, identifiant) et si le planning les a (`in_planning`).
+- `check_mail` : une passe tout de suite, la même que toutes les 30 minutes (jamais deux à la
+  fois) ; le résultat donne le nombre de nouveaux e-mails lus et les séances, et son `_meta`
+  `lia/changed` dit si ce que Tempo a reçu a changé.
+
+Sans ce secret, rien n'est servi : les passes seulement, comme avant.
+
 ## Configuration
 
 Variables d'environnement (préfixe `COACHBOX_`) ; les secrets sont des secrets Docker montés
@@ -80,6 +95,7 @@ dans `/run/secrets/<nom>`.
 | `COACHBOX_AUTHSERV_ID` | `authserv-id` du serveur de réception de l'utilisateur, premier mot de son en-tête `Authentication-Results` (`mx.google.com` pour Gmail) : seul son verdict est cru. |
 | `COACHBOX_TEMPO_URL` | API de Tempo, p. ex. `http://api:8000` dans la pile de Tempo. |
 | secret `coachbox_tempo_token` | Jeton d'API de Tempo (son secret `tempo_api_token`). |
+| secret `coachbox_lia_token` | Facultatif : jeton de Lia (son secret `lia_coachbox_token`) ; réglé, coachbox sert Lia (ci-dessous). |
 | `COACHBOX_VERTEX_PROJECT_ID`, `COACHBOX_VERTEX_REGION` | Projet Google Cloud et région Vertex AI (`global` par défaut). |
 | secret `coachbox_gcp_credentials` | Clé JSON d'un compte de service avec le rôle Vertex AI User (chemin : `COACHBOX_GCP_CREDENTIALS_FILE`). |
 | `COACHBOX_GEMINI_MODEL` | Modèle Gemini (`gemini-3.5-flash-lite` par défaut, celui de Tempo). |

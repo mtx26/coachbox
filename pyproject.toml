@@ -1,17 +1,19 @@
 [project]
 name = "coachbox"
 version = "0.1.0"
-description = "Reads the coach's e-mails with Gemini and sends the sessions to Tempo's API"
+description = "Reads the coach's e-mails with Gemini and sends the sessions to Tempo's API; MCP server for Lia"
 license = "MIT"
 requires-python = ">=3.13,<3.14"
 dependencies = [
     "google-auth>=2.40",
     "google-genai>=3.6",
     "httpx2>=2.16",
+    "mcp>=2.3.0",
     "pydantic>=2.12",
     "pydantic-settings>=2.10",
     "python-docx>=1.2.0",
     "tzdata>=2025.2",
+    "uvicorn>=0.34",
 ]
 
 [project.scripts]

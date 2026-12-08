@@ -23,4 +23,6 @@ COPY --from=build --chown=root:root /app/.venv /app/.venv
 ENV PATH="/app/.venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 USER coachbox
 WORKDIR /tmp
+# MCP server for Lia (only with the secret coachbox_lia_token).
+EXPOSE 8000
 CMD ["python", "-m", "coachbox"]

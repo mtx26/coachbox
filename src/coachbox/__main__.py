@@ -1,4 +1,5 @@
-"""coachbox process: one pass every 30 minutes until SIGTERM (``python -m coachbox``).
+"""coachbox process: one pass every 30 minutes until SIGTERM (``python -m coachbox``), and,
+with Lia's token, the MCP server for Lia on port 8000 (``coachbox.server``).
 
 Configuration: environment variables ``COACHBOX_*`` and Docker secrets mounted in
 ``/run/secrets`` (file ``coachbox_<field>``), README « Configuration ».
@@ -12,11 +13,13 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import httpx2
+import uvicorn
 from pydantic import AwareDatetime, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from coachbox.gemini import Gemini, client
 from coachbox.mail import Mailbox
+from coachbox.server import app, build
 from coachbox.service import run_once
 from coachbox.tempo import Tempo
 
@@ -55,6 +58,9 @@ class Settings(BaseSettings):
     """Tempo's timezone: the day that is « today » (past sessions are not sent) and the day of
     an e-mail."""
     state_file: Path = Path("/state/state.json")
+    lia_token: SecretStr | None = None
+    """Docker secret ``coachbox_lia_token``, optional: Lia's token for the MCP server (not set:
+    no server, the passes only)."""
     since: AwareDatetime | None = None
     """Optional, ISO 8601 with its offset: an e-mail sent before (``Date`` header) is never
     read, e.g. the deployment of the Tempo that stopped reading them (README « Passage depuis
@@ -80,17 +86,36 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
         settings.gemini_model,
     )
     stop = threading.Event()
-    signal.signal(signal.SIGTERM, lambda *_: stop.set())
-    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    lock = threading.Lock()  # one pass at a time: the loop's or Lia's (check_mail)
     headers = {"Authorization": f"Bearer {settings.tempo_token.get_secret_value()}"}
     with httpx2.Client(base_url=settings.tempo_url, headers=headers, timeout=60.0) as http:
-        while not stop.is_set():
-            try:
+
+        def run_pass() -> None:
+            with lock:
                 today = datetime.now(tz).date()
                 run_once(mailbox, gemini, Tempo(http), settings.state_file, today)
-            except Exception:  # IMAP or Tempo down, ...: logged, next pass in 30 minutes
-                logger.exception("pass failed")
-            stop.wait(INTERVAL.total_seconds())
+
+        def loop() -> None:
+            while not stop.is_set():
+                try:
+                    run_pass()
+                except Exception:  # IMAP or Tempo down, ...: logged, next pass in 30 minutes
+                    logger.exception("pass failed")
+                stop.wait(INTERVAL.total_seconds())
+
+        if settings.lia_token is None:
+            signal.signal(signal.SIGTERM, lambda *_: stop.set())
+            signal.signal(signal.SIGINT, lambda *_: stop.set())
+            loop()
+            return
+        passes = threading.Thread(target=loop, name="passes")
+        passes.start()
+        server = app(build(settings.state_file, run_pass), settings.lia_token.get_secret_value())
+        try:  # uvicorn handles SIGTERM, then the loop stops
+            uvicorn.run(server, host="0.0.0.0", port=8000, log_level="warning")  # noqa: S104
+        finally:
+            stop.set()
+            passes.join()
 
 
 if __name__ == "__main__":
