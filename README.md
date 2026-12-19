@@ -66,12 +66,14 @@ Une passe toutes les 30 minutes (`python -m coachbox`) :
 L'état (e-mails lus, séances du coach, éléments envoyés) est un fichier JSON,
 `COACHBOX_STATE_FILE` (`/state/state.json`), réécrit en entier puis renommé à chaque étape.
 
-## Lia
+## Lia et claude.ai
 
 Avec le secret `coachbox_lia_token`, coachbox sert aussi un serveur MCP à Lia, l'assistant de
 la maison ([maison](https://github.com/mtx26/maison)), sur le port 8000 (`/mcp`, Streamable
 HTTP, jeton `Bearer`) : la conversation peut lire ce que le coach a envoyé et
-relancer la lecture de la boîte.
+relancer la lecture de la boîte. Avec le secret `coachbox_claude_token`, claude.ai a les mêmes
+outils, par la porte MCP de la maison qui détient ce jeton. Chaque client a son propre jeton,
+révocable seul : les deux doivent différer (sinon le service s'arrête au démarrage).
 
 - `coach_sessions` : les séances que décrivent les e-mails du coach (jour ou semaine, heure,
   durée, contenu, identifiant) et si le planning les a (`in_planning`).
@@ -79,7 +81,7 @@ relancer la lecture de la boîte.
   fois) ; le résultat donne le nombre de nouveaux e-mails lus et les séances, et son `_meta`
   `lia/changed` dit si ce que Tempo a reçu a changé.
 
-Sans ce secret, `/mcp` refuse tout.
+Sans aucun de ces secrets, `/mcp` refuse tout ; un jeton inconnu reçoit 401.
 
 ## Problèmes et surveillance
 
@@ -129,6 +131,7 @@ dans `/run/secrets/<nom>`.
 | `COACHBOX_TEMPO_URL` | API de Tempo, p. ex. `http://api:8000` dans la pile de Tempo. |
 | secret `coachbox_tempo_token` | Jeton d'API de Tempo (son secret `tempo_api_token`). |
 | secret `coachbox_lia_token` | Facultatif : jeton de Lia (son secret `lia_coachbox_token`) ; réglé, coachbox sert Lia (ci-dessus). |
+| secret `coachbox_claude_token` | Facultatif : jeton de claude.ai, détenu par la porte MCP de la maison ; réglé, coachbox sert claude.ai par cette porte (ci-dessus). Différent de `coachbox_lia_token`. |
 | `COACHBOX_HA_URL` | Facultatif : URL de Home Assistant, p. ex. `http://homeassistant:8123` ; avec le secret suivant, les problèmes sont notifiés (ci-dessus). |
 | secret `coachbox_ha_notify_token` | Facultatif : jeton d'accès longue durée de Home Assistant, pour appeler `script.notifier`. |
 | `COACHBOX_VERTEX_PROJECT_ID`, `COACHBOX_VERTEX_REGION` | Projet Google Cloud et région Vertex AI (`global` par défaut). |
@@ -150,7 +153,8 @@ s'arrête au démarrage en le nommant.
   `/state` est écrit (`read_only: true` et un volume nommé sur `/state` dans la pile).
 - Réseau : sortie Internet (IMAP, Vertex AI), accès à l'API de Tempo et, pour les
   notifications, à Home Assistant. Port 8000 : `/health` pour la sonde de surveillance,
-  `/mcp` pour Lia (avec son jeton) ; le publier hors de la pile seulement pour la sonde.
+  `/mcp` pour Lia et la porte MCP (chacune avec son jeton) ; le publier hors de la pile
+  seulement pour la sonde.
 - Déploiement : un service dans une pile Docker (Swarm ou Compose) avec l'image épinglée sur
   une version, les variables `COACHBOX_*` ci-dessus, les secrets Docker nommés `coachbox_*`, un
   volume nommé sur `/state` et `read_only: true`. La sonde HTTP vise

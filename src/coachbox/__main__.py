@@ -1,6 +1,7 @@
 """coachbox process: one pass every 30 minutes until SIGTERM (``python -m coachbox``), and the
-HTTP server on port 8000 (``coachbox.server``): ``/health``, and the MCP server for Lia with
-her token. The problems are notified through Home Assistant when it is configured.
+HTTP server on port 8000 (``coachbox.server``): ``/health``, and the MCP server for each client
+with its own token (Lia, claude.ai through the MCP gate). The problems are notified through
+Home Assistant when it is configured.
 
 Configuration: environment variables ``COACHBOX_*`` and Docker secrets mounted in
 ``/run/secrets`` (file ``coachbox_<field>``), README « Configuration ».
@@ -12,11 +13,12 @@ import threading
 from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Self
 from zoneinfo import ZoneInfo
 
 import httpx2
 import uvicorn
-from pydantic import AwareDatetime, SecretStr
+from pydantic import AwareDatetime, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from coachbox.gemini import Gemini, client
@@ -63,6 +65,9 @@ class Settings(BaseSettings):
     state_file: Path = Path("/state/state.json")
     lia_token: SecretStr | None = None
     """Docker secret ``coachbox_lia_token``, optional: Lia's token for the MCP server."""
+    claude_token: SecretStr | None = None
+    """Docker secret ``coachbox_claude_token``, optional: claude.ai's token for the MCP server,
+    held by the home's MCP gate (infrastructure#10)."""
     ha_url: str | None = None
     """Optional, Home Assistant's URL, e.g. ``http://homeassistant:8123``: with
     ``ha_notify_token``, each problem is notified once through its ``script.notifier``."""
@@ -73,6 +78,13 @@ class Settings(BaseSettings):
     """Optional, ISO 8601 with its offset: an e-mail sent before (``Date`` header) is never
     read, e.g. the deployment of the Tempo that stopped reading them (README « Passage depuis
     Tempo »)."""
+
+    @model_validator(mode="after")
+    def _tokens(self) -> Self:
+        if secret(self.lia_token) and secret(self.lia_token) == secret(self.claude_token):
+            # One token per client: each can be revoked alone.
+            raise ValueError("lia_token and claude_token must differ")
+        return self
 
 
 def secret(value: SecretStr | None) -> str | None:
@@ -143,8 +155,9 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
                     logger.exception("pass failed")
                 stop.wait(INTERVAL.total_seconds())
 
-        lia = secret(settings.lia_token)
-        server = app(build(settings.state_file, run_pass), lia, health, INTERVAL)
+        clients = {"lia": secret(settings.lia_token), "claude": secret(settings.claude_token)}
+        tokens = {name: token for name, token in clients.items() if token}
+        server = app(build(settings.state_file, run_pass), tokens, health, INTERVAL)
         passes = threading.Thread(target=loop, name="passes")
         passes.start()
         try:  # uvicorn stops on SIGTERM, then the loop ends its pass

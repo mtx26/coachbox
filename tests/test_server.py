@@ -1,25 +1,31 @@
-"""The MCP server for Lia, in process (no network): the coach's sessions and a pass on request."""
+"""The MCP server for Lia and claude.ai, in process (no network): the coach's sessions and a
+pass on request, each client with its own token."""
 
 import json
 import socket
 import threading
 import time
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import anyio
 import httpx2
+import pytest
 import uvicorn
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
+from pydantic import ValidationError
 
+from coachbox.__main__ import Settings
 from coachbox.coach import Session
 from coachbox.server import Health, app, build
 from coachbox.service import Sent, State
 
 TOKEN = "T" * 32
+CLAUDE = "C" * 32
+TOKENS = {"lia": TOKEN, "claude": CLAUDE}
 
 
 def session(title: str, day: date | None, week: date | None = None) -> Session:
@@ -88,8 +94,8 @@ def test_check_mail_runs_a_pass_and_says_when_the_planning_changed(tmp_path: Pat
     assert again.meta["lia/changed"] is False
 
 
-def served(path: Path, lia: str | None = TOKEN, health: Health | None = None) -> Any:
-    return app(build(path, lambda: None), lia, health or Health(), timedelta(minutes=30))
+def served(path: Path, tokens: Mapping[str, str] = TOKENS, health: Health | None = None) -> Any:
+    return app(build(path, lambda: None), tokens, health or Health(), timedelta(minutes=30))
 
 
 def ask(
@@ -110,12 +116,28 @@ def ask(
     return sent
 
 
-def test_only_lia_s_token_opens_the_server(tmp_path: Path) -> None:
+def test_only_a_client_s_token_opens_the_server(tmp_path: Path) -> None:
     guarded = served(tmp_path / "state.json")
-    for authorization in (None, "Bearer wrong"):
+    for authorization in (None, "Bearer wrong", CLAUDE, f"Bearer {TOKEN}{CLAUDE}", "Bearer "):
         assert ask(guarded, "/mcp", authorization)[0]["status"] == 401
-    without = served(tmp_path / "state.json", lia=None)
-    assert ask(without, "/mcp", "Bearer ")[0]["status"] == 401
+    without = served(tmp_path / "state.json", tokens={})
+    for authorization in ("Bearer ", f"Bearer {TOKEN}"):
+        assert ask(without, "/mcp", authorization)[0]["status"] == 401
+
+
+def test_settings_refuse_one_token_for_lia_and_claude(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("imap_host", "imap_user", "imap_password", "sender", "authserv_id"):
+        monkeypatch.setenv(f"COACHBOX_{name.upper()}", "x")
+    monkeypatch.setenv("COACHBOX_TEMPO_URL", "http://api:8000")
+    monkeypatch.setenv("COACHBOX_TEMPO_TOKEN", "t" * 32)
+    monkeypatch.setenv("COACHBOX_VERTEX_PROJECT_ID", "project")
+    assert Settings().claude_token is None  # both optional
+    monkeypatch.setenv("COACHBOX_LIA_TOKEN", TOKEN)
+    monkeypatch.setenv("COACHBOX_CLAUDE_TOKEN", CLAUDE)
+    Settings()
+    monkeypatch.setenv("COACHBOX_CLAUDE_TOKEN", f"{TOKEN}\n")
+    with pytest.raises(ValidationError, match="must differ"):
+        Settings()
 
 
 def test_health_without_a_token_says_what_kept_the_last_pass_from_going_through(
@@ -135,8 +157,9 @@ def test_health_without_a_token_says_what_kept_the_last_pass_from_going_through(
     assert ask(guarded, "/health", None, "GET")[0]["status"] == 503
 
 
-def test_lia_reaches_the_server_over_http_with_its_token(tmp_path: Path) -> None:
-    """As in the stack: uvicorn, Streamable HTTP, Lia's bearer token, another host name."""
+def test_lia_and_claude_reach_the_server_over_http_with_their_tokens(tmp_path: Path) -> None:
+    """As in the stack: uvicorn, Streamable HTTP, each client's bearer token, another host
+    name."""
     path = tmp_path / "state.json"
     saved(path)
     with socket.socket() as probe:
@@ -150,8 +173,8 @@ def test_lia_reaches_the_server_over_http_with_its_token(tmp_path: Path) -> None
         while not server.started:
             time.sleep(0.05)
 
-        async def listed() -> list[str]:
-            headers = {"Authorization": f"Bearer {TOKEN}", "Host": f"coachbox:{port}"}
+        async def listed(token: str) -> list[str]:
+            headers = {"Authorization": f"Bearer {token}", "Host": f"coachbox:{port}"}
             async with (
                 httpx2.AsyncClient(headers=headers) as http,
                 Client(
@@ -160,7 +183,8 @@ def test_lia_reaches_the_server_over_http_with_its_token(tmp_path: Path) -> None
             ):
                 return [tool.name for tool in (await client.list_tools()).tools]
 
-        assert sorted(anyio.run(listed)) == ["check_mail", "coach_sessions"]
+        for token in (TOKEN, CLAUDE):
+            assert sorted(anyio.run(listed, token)) == ["check_mail", "coach_sessions"]
     finally:
         server.should_exit = True
         thread.join()

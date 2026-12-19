@@ -1,9 +1,11 @@
-"""coachbox's MCP server, for Lia (the home's assistant): the coach's sessions, and a pass now.
+"""coachbox's MCP server, for Lia (the home's assistant) and claude.ai (through the home's MCP
+gate): the coach's sessions, and a pass now.
 
 Two tools: ``coach_sessions`` reads the sessions the coach's e-mails describe (the state), and
 ``check_mail`` runs a pass at once (the same pass as every 30 minutes, never two at a time).
 A pass that changed what Tempo has says so in its result's ``_meta`` (``lia/changed``).
-Served at ``/mcp`` with a bearer token (Docker secret ``coachbox_lia_token``).
+Served at ``/mcp`` with each client's own bearer token (Docker secrets ``coachbox_lia_token``,
+``coachbox_claude_token``).
 
 The same HTTP app serves ``GET /health`` without a token, for the monitoring: whether the last
 pass went through (mailbox, Gemini, Tempo).
@@ -11,7 +13,7 @@ pass went through (mailbox, Gemini, Tempo).
 
 import hmac
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -87,9 +89,9 @@ class Health:
         return self.failure
 
 
-def app(server: MCPServer, lia_token: str | None, health: Health, every: timedelta) -> ASGIApp:
+def app(server: MCPServer, tokens: Mapping[str, str], health: Health, every: timedelta) -> ASGIApp:
     """The HTTP app: ``GET /health`` for anyone (200, or 503 with the problem), ``/mcp`` only
-    for Lia's bearer token (not set: nothing)."""
+    for the bearer token of a client in ``tokens`` (client -> token; empty: nothing)."""
     inner = server.streamable_http_app(host="0.0.0.0")  # noqa: S104 - in the stack's network
 
     async def respond(send: Send, status: int, body: bytes = b"") -> None:
@@ -107,7 +109,7 @@ def app(server: MCPServer, lia_token: str | None, health: Health, every: timedel
             await respond(send, 200 if problem is None else 503, json.dumps(body).encode())
             return
         given = dict(scope["headers"]).get(b"authorization", b"")
-        if lia_token is None or not hmac.compare_digest(given, f"Bearer {lia_token}".encode()):
+        if not any(hmac.compare_digest(given, f"Bearer {t}".encode()) for t in tokens.values()):
             await respond(send, 401)
         else:
             await inner(scope, receive, send)
