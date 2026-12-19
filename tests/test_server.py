@@ -5,7 +5,7 @@ import socket
 import threading
 import time
 from collections.abc import MutableMapping
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +16,7 @@ from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 
 from coachbox.coach import Session
-from coachbox.server import app, build
+from coachbox.server import Health, app, build
 from coachbox.service import Sent, State
 
 TOKEN = "T" * 32
@@ -88,11 +88,8 @@ def test_check_mail_runs_a_pass_and_says_when_the_planning_changed(tmp_path: Pat
     assert again.meta["lia/changed"] is False
 
 
-HA_TOKEN = "H" * 32
-
-
-def served(path: Path, lia: str | None = TOKEN, ha: str | None = HA_TOKEN) -> Any:
-    return app(build(path, lambda: None), path, lia, ha)
+def served(path: Path, lia: str | None = TOKEN, health: Health | None = None) -> Any:
+    return app(build(path, lambda: None), lia, health or Health(), timedelta(minutes=30))
 
 
 def ask(
@@ -115,26 +112,27 @@ def ask(
 
 def test_only_lia_s_token_opens_the_server(tmp_path: Path) -> None:
     guarded = served(tmp_path / "state.json")
-    for authorization in (None, "Bearer wrong", f"Bearer {HA_TOKEN}"):
+    for authorization in (None, "Bearer wrong"):
         assert ask(guarded, "/mcp", authorization)[0]["status"] == 401
     without = served(tmp_path / "state.json", lia=None)
     assert ask(without, "/mcp", "Bearer ")[0]["status"] == 401
 
 
-def test_home_assistant_reads_the_problems_with_its_own_token(tmp_path: Path) -> None:
-    path = tmp_path / "state.json"
-    State(problems={"m1#2": "la séance « Côtes » n'a ni jour ni semaine claire"}).save(path)
-    guarded = served(path)
-    sent = ask(guarded, "/v1/problems", f"Bearer {HA_TOKEN}", "GET")
+def test_health_without_a_token_says_what_kept_the_last_pass_from_going_through(
+    tmp_path: Path,
+) -> None:
+    health = Health()
+    guarded = served(tmp_path / "state.json", health=health)
+    sent = ask(guarded, "/health", None, "GET")
     assert sent[0]["status"] == 200
-    assert json.loads(sent[1]["body"]) == {
-        "problems": {"m1#2": "la séance « Côtes » n'a ni jour ni semaine claire"}
-    }
-    assert ask(guarded, "/v1/problems", f"Bearer {HA_TOKEN}")[0]["status"] == 405
-    for authorization in (None, f"Bearer {TOKEN}"):
-        assert ask(guarded, "/v1/problems", authorization, "GET")[0]["status"] == 401
-    without = served(path, ha=None)
-    assert ask(without, "/v1/problems", "Bearer ", "GET")[0]["status"] == 401
+    assert json.loads(sent[1]["body"]) == {"status": "ok", "problem": None}
+    health.failure = "Le planning est injoignable (Tempo: HTTP 503)."
+    sent = ask(guarded, "/health", None, "GET")
+    assert sent[0]["status"] == 503
+    assert json.loads(sent[1]["body"])["problem"] == health.failure
+    health.failure = None
+    health.finished = datetime.now(UTC) - timedelta(hours=2)  # the passes stopped
+    assert ask(guarded, "/health", None, "GET")[0]["status"] == 503
 
 
 def test_lia_reaches_the_server_over_http_with_its_token(tmp_path: Path) -> None:

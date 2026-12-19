@@ -8,9 +8,9 @@ The state (a JSON file in the service's volume) keeps:
   it);
 - ``sent``: per external id, the last element sent to Tempo and whether Tempo has it;
 - ``problems``: what the coach sent that did not reach the planning, in French for the user
-  (Home Assistant notifies them): an e-mail Gemini could not read (until it is read), a session
-  without a clear day or week, a session Tempo refused (until it accepts it or the session is
-  removed) or refused to remove.
+  (each one notified once, ``notified``): an e-mail Gemini could not read (until it is read),
+  a session without a clear day or week, a session Tempo refused (until it accepts it or the
+  session is removed) or refused to remove.
 
 Tempo receives what differs: a new or changed element (``create_event``), a removed one
 (``delete_event``). Tempo unavailable: the rest waits for the next pass. A refusal (422) is
@@ -51,6 +51,8 @@ class State(BaseModel):
     sent: dict[str, Sent] = {}
     problems: dict[str, str] = {}
     """By e-mail (``<Message-ID>``) or session (external id): why it is not in the planning."""
+    notified: dict[str, str] = {}
+    """The problems already notified, with the reason notified (a new reason is notified)."""
 
     @classmethod
     def load(cls, path: Path) -> "State":
@@ -171,8 +173,33 @@ def deliver(state: State, tempo: Tempo, today: date, save: Callable[[], None]) -
         save()
 
 
-def run_once(mailbox: Mailbox, gemini: Gemini, tempo: Tempo, path: Path, today: date) -> None:
-    """Read the new e-mails (stopping at the first Gemini failure), then update Tempo."""
+def notify_problems(state: State, notify: Callable[[str], None]) -> None:
+    """Notify each new problem (or new reason) once; a failed notification is retried at the
+    next pass."""
+    for ref, message in state.problems.items():
+        if state.notified.get(ref) == message:
+            continue
+        try:
+            notify(message)
+        except Exception as exc:  # Home Assistant unreachable, ...: retried at the next pass
+            logger.warning("notification failed: %s", type(exc).__name__)
+            continue
+        state.notified[ref] = message
+    state.notified = {ref: m for ref, m in state.notified.items() if ref in state.problems}
+
+
+def run_once(
+    mailbox: Mailbox,
+    gemini: Gemini,
+    tempo: Tempo,
+    path: Path,
+    today: date,
+    notify: Callable[[str], None] | None = None,
+) -> str | None:
+    """Read the new e-mails (stopping at the first Gemini failure), update Tempo, then notify
+    the new problems with ``notify`` (if given). Returns what kept the pass from going through
+    (in French, for ``/health``), None when nothing did; a mailbox failure raises."""
+    failures: list[str] = []
     state = State.load(path)
     for mail in mailbox.fetch(today - LOOKBACK, today):
         if mail.id in state.read:
@@ -185,6 +212,7 @@ def run_once(mailbox: Mailbox, gemini: Gemini, tempo: Tempo, path: Path, today: 
                 f"{_mail(mail)} : Gemini n'a pas pu le lire. Il sera relu à la prochaine passe "
                 "(tant qu'il a moins de 14 jours) ; les e-mails suivants attendent."
             )
+            failures.append("Gemini n'a pas pu lire un e-mail du coach.")
             state.save(path)
             break
         state.save(path)
@@ -192,3 +220,8 @@ def run_once(mailbox: Mailbox, gemini: Gemini, tempo: Tempo, path: Path, today: 
         deliver(state, tempo, today, lambda: state.save(path))
     except TempoUnavailableError as exc:
         logger.warning("%s: the rest waits for the next pass", exc)
+        failures.append(f"Le planning est injoignable ({exc}).")
+    if notify is not None:
+        notify_problems(state, notify)
+        state.save(path)
+    return " ".join(failures) or None

@@ -70,7 +70,7 @@ L'état (e-mails lus, séances du coach, éléments envoyés) est un fichier JSO
 
 Avec le secret `coachbox_lia_token`, coachbox sert aussi un serveur MCP à Lia, l'assistant de
 la maison ([maison](https://github.com/mtx26/maison)), sur le port 8000 (`/mcp`, Streamable
-HTTP, jeton `Bearer`, sans autre accès) : la conversation peut lire ce que le coach a envoyé et
+HTTP, jeton `Bearer`) : la conversation peut lire ce que le coach a envoyé et
 relancer la lecture de la boîte.
 
 - `coach_sessions` : les séances que décrivent les e-mails du coach (jour ou semaine, heure,
@@ -81,11 +81,10 @@ relancer la lecture de la boîte.
 
 Sans ce secret, `/mcp` refuse tout.
 
-## Home Assistant
+## Problèmes et surveillance
 
-Le plan du coach qui n'a pas pu être importé est notifié dans Home Assistant, en français, par
-l'intégration `coachbox` de ce dépôt (HACS, dépôt personnalisé, catégorie *Intégration*).
-coachbox garde dans son état ce qui n'a pas atteint le planning et pourquoi (`problems`) :
+coachbox garde dans son état ce que le coach a envoyé et qui n'a pas atteint le planning, et
+pourquoi (`problems`), en français :
 
 - un e-mail que Gemini n'a pas pu lire (« E-mail du coach du 20/11 « objet » : Gemini n'a pas
   pu le lire (…) ») ; le problème disparaît quand l'e-mail est lu à une passe suivante ;
@@ -94,21 +93,26 @@ coachbox garde dans son état ce qui n'a pas atteint le planning et pourquoi (`p
   l'accepte ou que le coach l'annule ;
 - une annulation que Tempo a refusée, avec sa raison.
 
-Avec le secret `coachbox_ha_token`, coachbox sert ces problèmes sur le port 8000
-(`GET /v1/problems`, jeton `Bearer` de Home Assistant, sans autre accès). L'intégration les
-lit toutes les 5 minutes et crée une notification persistante par nouveau problème ; un
-problème qui disparaît retire sa notification. Les problèmes déjà notifiés sont enregistrés
-dans Home Assistant : une notification fermée ne revient pas, même après un redémarrage.
-Configuration : l'URL de coachbox (p. ex. `http://<IP du serveur>:18002`, le port que la pile
-publie pour Home Assistant) et le jeton `coachbox_ha_token`. Un jeton refusé demande une
-nouvelle authentification.
+**Notification.** Avec `COACHBOX_HA_URL` et le secret `coachbox_ha_notify_token` (jeton
+d'accès longue durée de Home Assistant), chaque nouveau problème est envoyé **une fois** à la
+porte de notification de Home Assistant, le script `script.notifier`
+(`POST /api/services/script/notifier`, champs `title` « coachbox », `message` la raison,
+`sujet` « coach », `urgence` « important »). Les problèmes notifiés sont enregistrés dans
+l'état (`notified`) : pas de doublon, même après un redémarrage ; une nouvelle raison pour le
+même problème est notifiée à nouveau ; une notification qui échoue (Home Assistant
+injoignable) est retentée à la passe suivante. Sans ces deux réglages, aucune notification.
 
 Un problème sans suite possible (séance sans jour, annulation refusée) reste listé : il n'est
-notifié qu'une fois. Une nouvelle raison pour le même problème est notifiée à nouveau. Une séance
-passée, non envoyée par conception, n'est pas un problème (celui d'une séance refusée disparaît
-quand son jour est passé). Un e-mail de l'adresse
-du coach que le serveur de réception n'a pas authentifié n'est pas notifié (seulement
+notifié qu'une fois. Une séance passée, non envoyée par conception, n'est pas un problème
+(celui d'une séance refusée disparaît quand son jour est passé). Un e-mail de l'adresse du
+coach que le serveur de réception n'a pas authentifié n'est pas notifié (seulement
 journalisé) : coachbox ne sait pas qu'il venait du coach.
+
+**Surveillance.** `GET /health` (port 8000, sans jeton, sans appel extérieur) dit si la
+dernière passe est passée : `200 {"status": "ok", "problem": null}`, sinon `503` avec le
+problème en français : boîte e-mail injoignable (la passe a échoué), un e-mail que Gemini n'a
+pas pu lire, planning (Tempo) injoignable, ou aucune passe terminée depuis plus d'une heure.
+Fait pour une sonde HTTP (Uptime Kuma, par exemple) qui attend un code 200.
 
 ## Configuration
 
@@ -125,7 +129,8 @@ dans `/run/secrets/<nom>`.
 | `COACHBOX_TEMPO_URL` | API de Tempo, p. ex. `http://api:8000` dans la pile de Tempo. |
 | secret `coachbox_tempo_token` | Jeton d'API de Tempo (son secret `tempo_api_token`). |
 | secret `coachbox_lia_token` | Facultatif : jeton de Lia (son secret `lia_coachbox_token`) ; réglé, coachbox sert Lia (ci-dessus). |
-| secret `coachbox_ha_token` | Facultatif : jeton de l'intégration Home Assistant ; réglé, coachbox lui sert les problèmes (ci-dessus). Sans aucun des deux jetons (ou avec des secrets vides), aucun serveur : les passes seulement. |
+| `COACHBOX_HA_URL` | Facultatif : URL de Home Assistant, p. ex. `http://homeassistant:8123` ; avec le secret suivant, les problèmes sont notifiés (ci-dessus). |
+| secret `coachbox_ha_notify_token` | Facultatif : jeton d'accès longue durée de Home Assistant, pour appeler `script.notifier`. |
 | `COACHBOX_VERTEX_PROJECT_ID`, `COACHBOX_VERTEX_REGION` | Projet Google Cloud et région Vertex AI (`global` par défaut). |
 | secret `coachbox_gcp_credentials` | Clé JSON d'un compte de service avec le rôle Vertex AI User (chemin : `COACHBOX_GCP_CREDENTIALS_FILE`). |
 | `COACHBOX_GEMINI_MODEL` | Modèle Gemini (`gemini-3.5-flash-lite` par défaut, celui de Tempo). |
@@ -133,7 +138,7 @@ dans `/run/secrets/<nom>`.
 | `COACHBOX_STATE_FILE` | Fichier d'état (`/state/state.json` par défaut). |
 | `COACHBOX_SINCE` | Facultatif : date-heure ISO 8601 avec son fuseau (p. ex. `2026-12-04T10:00:00+01:00`) ; un e-mail envoyé avant (en-tête `Date`) n'est jamais lu. Sert au passage depuis Tempo (ci-dessous). Sans réglage, tous les e-mails des 14 derniers jours. |
 
-Tous les réglages sans valeur par défaut, sauf `COACHBOX_SINCE`, sont obligatoires : il manque
+Tous les réglages sans valeur par défaut, sauf ceux dits facultatifs, sont obligatoires : il manque
 l'un d'eux (ou une valeur est invalide, une date-heure sans fuseau par exemple), le service
 s'arrête au démarrage en le nommant.
 
@@ -143,11 +148,15 @@ s'arrête au démarrage en le nommant.
   après les contrôles, sur `main` (`latest`, `sha-<court>`) et sur une étiquette `vX.Y.Z`.
   Utilisateur non root (uid 10003), prévue pour une racine en lecture seule : seul le volume
   `/state` est écrit (`read_only: true` et un volume nommé sur `/state` dans la pile).
-- Réseau : sortie Internet (IMAP, Vertex AI) et accès à l'API de Tempo. Port 8000 (avec un
-  jeton) : Lia par le réseau de la pile, Home Assistant par le port que la pile publie.
-- Versions : une étiquette `vX.Y.Z` est à la fois celle de l'image et celle de l'intégration
-  (la CI vérifie `pyproject.toml` et `custom_components/coachbox/manifest.json`) ; la release
-  GitHub du même nom est la version que HACS propose.
+- Réseau : sortie Internet (IMAP, Vertex AI), accès à l'API de Tempo et, pour les
+  notifications, à Home Assistant. Port 8000 : `/health` pour la sonde de surveillance,
+  `/mcp` pour Lia (avec son jeton) ; le publier hors de la pile seulement pour la sonde.
+- Déploiement : un service dans une pile Docker (Swarm ou Compose) avec l'image épinglée sur
+  une version, les variables `COACHBOX_*` ci-dessus, les secrets Docker nommés `coachbox_*`, un
+  volume nommé sur `/state` et `read_only: true`. La sonde HTTP vise
+  `http://<hôte>:<port publié>/health`.
+- Versions : une étiquette `vX.Y.Z` est la version de l'image (la CI vérifie
+  `pyproject.toml`).
 - Journaux : une ligne par e-mail lu (identifiant, nombre de séances), par élément envoyé
   (résultat de Tempo : `created`, `updated`, `unchanged`, `proposed`) et par refus ou attente
   (raison). Jamais le contenu d'un e-mail.
@@ -191,16 +200,8 @@ uv run ruff format --check . && uv run ruff check . && uv run mypy src tests
 uv run pytest -q
 ```
 
-L'intégration Home Assistant (sous Linux ou WSL), depuis `homeassistant/` :
-
-```bash
-uv sync
-uv run ruff format --check . ../custom_components && uv run ruff check . ../custom_components
-uv run mypy && uv run pytest -q
-```
-
 Les tests n'appellent aucun service réel : réponses de Gemini simulées, API de Tempo simulée
-(`httpx2.MockTransport`), serveur IMAP simulé.
+(`httpx2.MockTransport`), serveur IMAP et Home Assistant simulés.
 
 ## Licence
 

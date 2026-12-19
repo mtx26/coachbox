@@ -1,6 +1,6 @@
-"""coachbox process: one pass every 30 minutes until SIGTERM (``python -m coachbox``), and,
-with Lia's or Home Assistant's token, the HTTP server on port 8000 (``coachbox.server``): the
-MCP server for Lia, the problems for Home Assistant.
+"""coachbox process: one pass every 30 minutes until SIGTERM (``python -m coachbox``), and the
+HTTP server on port 8000 (``coachbox.server``): ``/health``, and the MCP server for Lia with
+her token. The problems are notified through Home Assistant when it is configured.
 
 Configuration: environment variables ``COACHBOX_*`` and Docker secrets mounted in
 ``/run/secrets`` (file ``coachbox_<field>``), README « Configuration ».
@@ -9,7 +9,8 @@ Configuration: environment variables ``COACHBOX_*`` and Docker secrets mounted i
 import logging
 import signal
 import threading
-from datetime import datetime, timedelta
+from contextlib import ExitStack
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -20,7 +21,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from coachbox.gemini import Gemini, client
 from coachbox.mail import Mailbox
-from coachbox.server import app, build
+from coachbox.notify import Notifier
+from coachbox.server import Health, app, build
 from coachbox.service import run_once
 from coachbox.tempo import Tempo
 
@@ -61,13 +63,21 @@ class Settings(BaseSettings):
     state_file: Path = Path("/state/state.json")
     lia_token: SecretStr | None = None
     """Docker secret ``coachbox_lia_token``, optional: Lia's token for the MCP server."""
-    ha_token: SecretStr | None = None
-    """Docker secret ``coachbox_ha_token``, optional: the token of coachbox's Home Assistant
-    integration (``GET /v1/problems``). Neither token set: no server, the passes only."""
+    ha_url: str | None = None
+    """Optional, Home Assistant's URL, e.g. ``http://homeassistant:8123``: with
+    ``ha_notify_token``, each problem is notified once through its ``script.notifier``."""
+    ha_notify_token: SecretStr | None = None
+    """Docker secret ``coachbox_ha_notify_token``, optional: a long-lived access token of Home
+    Assistant."""
     since: AwareDatetime | None = None
     """Optional, ISO 8601 with its offset: an e-mail sent before (``Date`` header) is never
     read, e.g. the deployment of the Tempo that stopped reading them (README « Passage depuis
     Tempo »)."""
+
+
+def secret(value: SecretStr | None) -> str | None:
+    """The secret as clients read it (stripped); empty: not set."""
+    return (value.get_secret_value().strip() or None) if value else None
 
 
 def main() -> None:  # pragma: no cover - process loop, the pass is tested
@@ -93,30 +103,48 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     lock = threading.Lock()  # one pass at a time: the loop's or Lia's (check_mail)
+    health = Health()
     headers = {"Authorization": f"Bearer {settings.tempo_token.get_secret_value()}"}
-    with httpx2.Client(base_url=settings.tempo_url, headers=headers, timeout=60.0) as http:
+    with ExitStack() as stack:
+        http = stack.enter_context(
+            httpx2.Client(base_url=settings.tempo_url, headers=headers, timeout=60.0)
+        )
+        notify = None
+        ha_token = secret(settings.ha_notify_token)
+        if settings.ha_url and ha_token:
+            notify = Notifier(
+                stack.enter_context(
+                    httpx2.Client(
+                        base_url=settings.ha_url,
+                        headers={"Authorization": f"Bearer {ha_token}"},
+                        timeout=30.0,
+                    )
+                )
+            )
 
         def run_pass() -> None:
             with lock:
                 today = datetime.now(tz).date()
-                run_once(mailbox, gemini, Tempo(http), settings.state_file, today)
+                try:
+                    health.failure = run_once(
+                        mailbox, gemini, Tempo(http), settings.state_file, today, notify
+                    )
+                except Exception as exc:
+                    health.failure = f"La passe a échoué ({type(exc).__name__})."
+                    raise
+                finally:
+                    health.finished = datetime.now(UTC)
 
         def loop() -> None:
             while not stop.is_set():
                 try:
                     run_pass()
-                except Exception:  # IMAP or Tempo down, ...: logged, next pass in 30 minutes
+                except Exception:  # IMAP down, ...: logged, next pass in 30 minutes
                     logger.exception("pass failed")
                 stop.wait(INTERVAL.total_seconds())
 
-        lia, ha = (
-            (secret.get_secret_value().strip() or None) if secret else None  # as clients read it
-            for secret in (settings.lia_token, settings.ha_token)
-        )
-        if lia is None and ha is None:
-            loop()
-            return
-        server = app(build(settings.state_file, run_pass), settings.state_file, lia, ha)
+        lia = secret(settings.lia_token)
+        server = app(build(settings.state_file, run_pass), lia, health, INTERVAL)
         passes = threading.Thread(target=loop, name="passes")
         passes.start()
         try:  # uvicorn stops on SIGTERM, then the loop ends its pass

@@ -5,14 +5,15 @@ Two tools: ``coach_sessions`` reads the sessions the coach's e-mails describe (t
 A pass that changed what Tempo has says so in its result's ``_meta`` (``lia/changed``).
 Served at ``/mcp`` with a bearer token (Docker secret ``coachbox_lia_token``).
 
-The same HTTP app serves ``GET /v1/problems`` to coachbox's Home Assistant integration, with its
-own bearer token (Docker secret ``coachbox_ha_token``): what the coach sent that did not reach
-the planning, and why (``State.problems``), which Home Assistant notifies.
+The same HTTP app serves ``GET /health`` without a token, for the monitoring: whether the last
+pass went through (mailbox, Gemini, Tempo).
 """
 
 import hmac
 import json
 from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -71,14 +72,24 @@ def build(state_file: Path, run_pass: Callable[[], None]) -> MCPServer:
     return server
 
 
-PROBLEMS_PATH = "/v1/problems"
+@dataclass
+class Health:
+    """The outcome of the last pass, for ``GET /health``."""
+
+    failure: str | None = None
+    """What kept the last pass from going through, in French; None: it went through."""
+    finished: datetime = field(default_factory=lambda: datetime.now(UTC))
+    """When the last pass ended (the start of the process before the first one)."""
+
+    def problem(self, every: timedelta) -> str | None:
+        if datetime.now(UTC) - self.finished > 2 * every:
+            return "Aucune passe terminée depuis plus d'une heure."
+        return self.failure
 
 
-def app(
-    server: MCPServer, state_file: Path, lia_token: str | None, ha_token: str | None
-) -> ASGIApp:
-    """The HTTP app: ``/mcp`` only for Lia's bearer token, ``GET /v1/problems`` only for Home
-    Assistant's (a token not set opens nothing)."""
+def app(server: MCPServer, lia_token: str | None, health: Health, every: timedelta) -> ASGIApp:
+    """The HTTP app: ``GET /health`` for anyone (200, or 503 with the problem), ``/mcp`` only
+    for Lia's bearer token (not set: nothing)."""
     inner = server.streamable_http_app(host="0.0.0.0")  # noqa: S104 - in the stack's network
 
     async def respond(send: Send, status: int, body: bytes = b"") -> None:
@@ -90,17 +101,15 @@ def app(
         if scope["type"] != "http":
             await inner(scope, receive, send)
             return
-        problems = scope["path"] == PROBLEMS_PATH
-        token = ha_token if problems else lia_token
+        if scope["path"] == "/health":
+            problem = health.problem(every)
+            body = {"status": "ok" if problem is None else "error", "problem": problem}
+            await respond(send, 200 if problem is None else 503, json.dumps(body).encode())
+            return
         given = dict(scope["headers"]).get(b"authorization", b"")
-        if token is None or not hmac.compare_digest(given, f"Bearer {token}".encode()):
+        if lia_token is None or not hmac.compare_digest(given, f"Bearer {lia_token}".encode()):
             await respond(send, 401)
-        elif not problems:
-            await inner(scope, receive, send)
-        elif scope["method"] != "GET":
-            await respond(send, 405)
         else:
-            found = State.load(state_file).problems
-            await respond(send, 200, json.dumps({"problems": found}).encode())
+            await inner(scope, receive, send)
 
     return routed

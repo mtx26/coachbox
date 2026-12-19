@@ -15,6 +15,7 @@ from coachbox import coach
 from coachbox.coach import Reading
 from coachbox.gemini import Gemini
 from coachbox.mail import Mail
+from coachbox.notify import Notifier
 from coachbox.service import State, deliver, run_once
 from coachbox.tempo import Tempo
 
@@ -85,6 +86,9 @@ class Box:
         self.models = Models()
         self.api = Api()
         self.path = tmp_path / "state.json"
+        self.notified: list[str] = []
+        self.ha_down = False
+        self.failure: str | None = None
 
     def fetch(self, since: date, today: date) -> list[Mail]:
         assert (since, today) == (date(2026, 11, 6), TODAY)
@@ -105,14 +109,20 @@ class Box:
             transport=httpx2.MockTransport(self.api),
         )
         with http:
-            run_once(
+            self.failure = run_once(
                 self,
                 Gemini(SimpleNamespace(models=self.models), "m"),
                 Tempo(http),
                 self.path,
                 TODAY,
+                self.notify,
             )
         return self.api.calls[before:]
+
+    def notify(self, message: str) -> None:
+        if self.ha_down:
+            raise httpx2.ConnectError("down")
+        self.notified.append(message)
 
 
 @pytest.fixture
@@ -469,3 +479,57 @@ def test_a_refused_session_whose_day_is_past_is_no_longer_a_problem(box: Box) ->
     with httpx2.Client(base_url="http://tempo", transport=httpx2.MockTransport(box.api)) as http:
         deliver(state, Tempo(http), date(2026, 11, 25), lambda: state.save(box.path))
     assert problems(box) == {}
+
+
+def test_a_pass_says_what_kept_it_from_going_through(box: Box) -> None:
+    box.receive("m1", "", answer(session("Footing", "2026-11-25")))
+    box.run()
+    assert box.failure == "Gemini n'a pas pu lire un e-mail du coach."
+    box.api.down = True
+    box.run()
+    assert box.failure == "Le planning est injoignable (Tempo: HTTP 503)."
+    box.api.down = False
+    box.run()
+    assert box.failure is None
+
+
+def test_each_problem_is_notified_once_and_again_with_a_new_reason(box: Box) -> None:
+    box.receive("m1", answer(session("Footing", "2026-11-24")))
+    box.api.refused["m1#1"] = "fenêtre trop courte"
+    box.ha_down = True
+    box.run()
+    assert box.notified == []  # Home Assistant down: retried at the next pass
+    box.ha_down = False
+    box.run()
+    box.run()
+    assert box.notified == [problems(box)["m1#1"]]
+    box.api.refused["m1#1"] = "élément verrouillé"
+    box.receive("m2", answer(session("Footing", "2026-11-25", replaces="m1#1")))
+    box.run()
+    assert len(box.notified) == 2 and "élément verrouillé" in box.notified[1]
+    box.api.refused.clear()
+    box.receive("m3", answer(session("Footing", "2026-11-26", replaces="m1#1")))
+    box.run()
+    assert State.load(box.path).notified == {}
+
+
+def test_home_assistant_s_notifier_receives_the_problem() -> None:
+    received: list[tuple[str, dict[str, Any]]] = []
+
+    def ha(request: httpx2.Request) -> httpx2.Response:
+        received.append((request.url.path, json.loads(request.content)))
+        return httpx2.Response(200, json=[])
+
+    with httpx2.Client(base_url="http://ha", transport=httpx2.MockTransport(ha)) as http:
+        Notifier(http)("Séance refusée")
+    assert received == [
+        (
+            "/api/services/script/notifier",
+            {
+                "title": "coachbox",
+                "message": "Séance refusée",
+                "sujet": "coach",
+                "urgence": "important",
+            },
+        )
+    ]
