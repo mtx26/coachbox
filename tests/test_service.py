@@ -3,7 +3,9 @@ session saved or deleted in conversation; the state of coachbox 0.5.0."""
 
 import json
 import logging
+import re
 import shutil
+import subprocess
 from collections.abc import Callable
 from datetime import date
 from pathlib import Path
@@ -670,6 +672,23 @@ def test_without_tempo_a_session_said_in_conversation_waits_for_the_next_pass(bo
     assert box.run() == [("create_event", element(waiting.id, "Footing", "2026-11-24"))]
 
 
+def test_a_session_saved_or_deleted_is_a_change_whatever_tempo_did(box: Box) -> None:
+    """Claude failing after the call, Lia says « Rien n'a été modifié ; réessayez » unless the
+    call changed something (``lia/changed``): a session saved in coachbox would be saved twice
+    and sent twice at the next pass."""
+    footing = said("Footing", "2026-11-24")
+    box.api.down = True
+    waiting = box.say(lambda path, tempo: save(path, tempo, TODAY, footing))
+    gone = box.say(lambda path, tempo: delete(path, tempo, TODAY, waiting.id))
+    pending = box.say(lambda path, tempo: save(path, tempo, TODAY, footing))
+    box.api.down = False
+    sent = box.say(lambda path, tempo: save(path, tempo, TODAY, footing, pending.id))  # the same
+    box.api.refused["*"] = "fenêtre plus courte que la durée"
+    refused = box.say(lambda path, tempo: save(path, tempo, TODAY, said("Côtes", "2026-11-25")))
+    assert [o.changed for o in (waiting, gone, pending, sent, refused)] == [True] * 5
+    assert box.api.calls == [("create_event", element(pending.id, "Footing", "2026-11-24"))]
+
+
 def test_the_state_of_coachbox_0_5_0_is_kept_and_a_timed_training_becomes_fixed(
     box: Box,
 ) -> None:
@@ -706,3 +725,57 @@ def test_the_state_of_coachbox_0_5_0_is_kept_and_a_timed_training_becomes_fixed(
         s.known for s in state.sent.values()
     )
     assert box.run() == []  # then nothing more
+
+
+def step(kind: str, **fields: Any) -> dict[str, Any]:
+    return {
+        "type": kind,
+        "seconds": None,
+        "meters": None,
+        "pace": None,
+        "heart_rate": None,
+        "description": "",
+    } | fields
+
+
+def test_the_way_back_to_0_5_0_keeps_the_notes_and_duration_tempo_has(box: Box) -> None:
+    """The README's conversion of the state for coachbox 0.5.0, which sends a session's notes
+    and duration as they are: kept as Tempo has them (the steps in words, the duration from the
+    steps), 0.5.0 sends again only what it cannot keep (a fixed training: flexible)."""
+    intervals = said(
+        "Fractionné",
+        "2026-11-26",
+        start_time="18:30",
+        notes="Sur piste.",
+        blocks=[
+            {
+                "repeat": 6,
+                "steps": [
+                    step("interval", meters=1000, pace={"fastest": 225, "slowest": 235}),
+                    step("recovery", seconds=120),
+                ],
+            }
+        ],
+    )
+    saved = box.say(lambda path, tempo: save(path, tempo, TODAY, intervals))
+    readme = Path(__file__).parents[1].joinpath("README.md").read_text(encoding="utf-8")
+    match = re.search(r"jq '([^']+)' state\.json > state\.0\.5\.json", readme)
+    assert match is not None
+    converted = subprocess.run(  # noqa: S603 - the README's own filter, on a test state
+        [str(shutil.which("jq")), match[1], str(box.path)],
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    assert json.loads(converted.stdout)["sessions"] == {
+        saved.id: {
+            "kind": "training",
+            "title": "Fractionné",
+            "day": "2026-11-26",
+            "week": None,
+            "start_time": "18:30:00",
+            "duration_minutes": 36,
+            "notes": "6 x (Effort 1000 m à 3:45-3:55/km ; Récupération 2 min)\n\nSur piste.",
+            "replaces": None,
+        }
+    }

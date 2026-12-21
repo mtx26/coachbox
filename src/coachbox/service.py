@@ -216,7 +216,8 @@ class Outcome(BaseModel):
     problem: str | None
     """Why the session is not (or not as saved) in the planning, in French."""
     changed: bool = Field(exclude=True)
-    """Whether what Tempo has changed (the tools' ``_meta`` ``lia/changed``)."""
+    """Whether the call changed something (the tools' ``_meta`` ``lia/changed``): the session
+    saved or deleted, whatever Tempo did with it, or what Tempo was sent."""
 
 
 def save(
@@ -231,8 +232,9 @@ def save(
     if past(session, today):
         raise ChangeError("Le jour de cette séance est passé : elle n'irait pas au planning.")
     ref = ref or uuid.uuid4().hex[:12]
+    changed = state.sessions.get(ref) != session
     state.sessions[ref] = session
-    return _deliver_now(state, path, tempo, today, ref)
+    return _deliver_now(state, path, tempo, today, ref, changed)
 
 
 def delete(path: Path, tempo: Tempo, today: date, ref: str) -> Outcome:
@@ -240,12 +242,15 @@ def delete(path: Path, tempo: Tempo, today: date, ref: str) -> Outcome:
     state = State.load(path)
     if state.sessions.pop(ref, None) is None:
         raise ChangeError(f"Séance inconnue : {ref}.")
-    return _deliver_now(state, path, tempo, today, ref)
+    return _deliver_now(state, path, tempo, today, ref, changed=True)
 
 
-def _deliver_now(state: State, path: Path, tempo: Tempo, today: date, ref: str) -> Outcome:
-    """Save ``state``, then bring Tempo up to date. A problem of ``ref`` is answered in the
-    conversation: marked notified, never sent to Home Assistant as well."""
+def _deliver_now(
+    state: State, path: Path, tempo: Tempo, today: date, ref: str, changed: bool
+) -> Outcome:
+    """Save ``state`` (``changed``: its sessions changed), then bring Tempo up to date. A
+    problem of ``ref`` is answered in the conversation: marked notified, never sent to Home
+    Assistant as well."""
     before = dict(state.sent)
     state.save(path)
     answers: dict[str, str] = {}
@@ -264,7 +269,7 @@ def _deliver_now(state: State, path: Path, tempo: Tempo, today: date, ref: str) 
         tempo=answers.get(ref),
         sent=None if sent is None else sent.element,
         problem=state.problems.get(ref) or unreachable,
-        changed=state.sent != before,
+        changed=changed or state.sent != before,
     )
 
 

@@ -6,9 +6,10 @@ written directly, and a pass now.
 - ``save_session`` saves a structured session (new, or replacing one by its id) and
   ``delete_session`` deletes one: Tempo is brought up to date at once, without preview;
 - ``check_mail`` runs a pass at once (the same pass as every 30 minutes, never two at a time).
-A call that changed what Tempo has says so in its result's ``_meta`` (``lia/changed``). The
-tools' input schemas fit strict tool use of the Claude API (``additionalProperties: false``),
-for the e-mail pass that will give them to Claude (#6).
+A call that changed something (a session saved or deleted, what Tempo has) says so in its
+result's ``_meta`` (``lia/changed``). The tools' input schemas fit strict tool use of the
+Claude API (``additionalProperties: false``), for the e-mail pass that will give them to Claude
+(#6).
 Served at ``/mcp`` with each client's own bearer token (Docker secrets ``coachbox_lia_token``,
 ``coachbox_claude_token``).
 

@@ -104,8 +104,11 @@ crée par `save_session`, jamais dans Tempo directement.
 - `check_mail` : une passe tout de suite, la même que toutes les 30 minutes (jamais deux à la
   fois) ; le résultat donne le nombre de nouveaux e-mails lus et les séances.
 
-Le `_meta` `lia/changed` d'un résultat dit si ce que Tempo a reçu a changé. Une modification
-et une passe ne se font jamais en même temps. Sans aucun de ces secrets, `/mcp` refuse tout ;
+Le `_meta` `lia/changed` d'un résultat dit si l'appel a changé quelque chose : pour
+`save_session` et `delete_session`, la séance, même refusée par Tempo ou en attente de Tempo
+injoignable (si Claude échoue ensuite, Lia ne dit donc pas « Rien n'a été modifié ;
+réessayez » : réessayer l'enregistrerait deux fois) ; pour `check_mail`, ce que Tempo a reçu.
+Une modification et une passe ne se font jamais en même temps. Sans aucun de ces secrets, `/mcp` refuse tout ;
 un jeton inconnu reçoit 401.
 
 ### Séance structurée
@@ -222,9 +225,15 @@ s'arrête au démarrage en le nommant.
   (raison). Jamais le contenu d'un e-mail.
 - Retour à 0.5.0 : 0.5.0 ne relit pas l'état des versions suivantes (étapes des séances).
   Service arrêté, convertir l'état puis déployer 0.5.0 :
-  `jq '.sessions |= map_values(del(.blocks) + {replaces: null})' state.json > state.0.5.json
-  && mv state.0.5.json state.json`. Les étapes sont perdues dans coachbox ; Tempo garde leur
-  texte dans les notes.
+
+  ```sh
+  jq '.sent as $sent | .sessions |= with_entries(.value |= del(.blocks) + {replaces: null} | .value += ($sent[.key].element // {} | {notes, duration_minutes} | del(..|nulls)))' state.json > state.0.5.json && mv state.0.5.json state.json
+  ```
+
+  Chaque séance garde les notes et la durée que Tempo a reçues (les étapes en texte, la durée
+  calculée) : 0.5.0, qui les envoie telles quelles, ne renvoie qu'un entraînement fixe, une
+  fois, en flexible à son jour et son heure conseillés. Les étapes sont perdues dans
+  coachbox, ainsi que celles d'une séance que Tempo n'a jamais reçue.
 - Relire tout depuis le début : arrêter le service et supprimer le fichier d'état. Les
   e-mails des 14 derniers jours (envoyés depuis `COACHBOX_SINCE` s'il est réglé) sont relus ;
   Tempo met à jour sur place les séances déjà connues (même identifiant). L'identifiant dépend
