@@ -1,9 +1,15 @@
 """coachbox's MCP server, for Lia (the home's assistant) and claude.ai (through the home's MCP
-gate): the coach's sessions, and a pass now.
+gate), with the same tools and rights for both (owner's decision of 21/12, #5): the sessions,
+written directly, and a pass now.
 
-Two tools: ``coach_sessions`` reads the sessions the coach's e-mails describe (the state), and
-``check_mail`` runs a pass at once (the same pass as every 30 minutes, never two at a time).
-A pass that changed what Tempo has says so in its result's ``_meta`` (``lia/changed``).
+- ``coach_sessions`` reads the sessions (the state) and whether Tempo has them;
+- ``save_session`` saves a structured session (new, or replacing one by its id) and
+  ``delete_session`` deletes one: Tempo is brought up to date at once, without preview;
+- ``check_mail`` runs a pass at once (the same pass as every 30 minutes, never two at a time).
+A call that changed something (a session saved or deleted, what Tempo has) says so in its
+result's ``_meta`` (``lia/changed``). The tools' input schemas fit strict tool use of the
+Claude API (``additionalProperties: false``), for the e-mail pass that will give them to Claude
+(#6).
 Served at ``/mcp`` with each client's own bearer token (Docker secrets ``coachbox_lia_token``,
 ``coachbox_claude_token``).
 
@@ -15,46 +21,94 @@ import hmac
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import anyio
 from mcp import types
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.tools import Tool
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from coachbox.service import State
+from coachbox import service
+from coachbox.service import ChangeError, Outcome, State
+from coachbox.session import Session
+from coachbox.tempo import Tempo
 
 INSTRUCTIONS = (
-    "coachbox lit les e-mails du coach de course à pied et envoie ses séances au planning "
-    "(Tempo). coach_sessions donne les séances que le coach a envoyées ; check_mail relit la "
-    "boîte tout de suite, quand la personne le demande."
+    "coachbox garde les séances de course à pied (celles des e-mails du coach et celles dites "
+    "en conversation) et les envoie au planning (Tempo) : une séance du coach se crée par "
+    "save_session, jamais dans Tempo directement. save_session crée une séance ou la remplace "
+    "(son id), delete_session la supprime : c'est fait tout de suite, sans aperçu. "
+    "coach_sessions donne les séances et leur id ; check_mail relit la boîte tout de suite, "
+    "quand la personne le demande."
 )
+
+Write = Callable[[Callable[[Tempo, date], Outcome]], Outcome]
+"""Runs a change with Tempo and today's date, one at a time with the passes."""
 
 
 def sessions(state: State) -> list[dict[str, Any]]:
-    """The coach's sessions, by day (or week), with whether Tempo has them."""
+    """The sessions, by day (or week), with whether Tempo has them."""
     listed = [
-        session.model_dump(mode="json", exclude={"replaces"})
+        session.model_dump(mode="json")
         | {"id": ref, "in_planning": ref in state.sent and state.sent[ref].known}
         for ref, session in state.sessions.items()
     ]
     return sorted(listed, key=lambda s: str(s["day"] or s["week"]))
 
 
-def build(state_file: Path, run_pass: Callable[[], None]) -> MCPServer:
-    """The server over the state in ``state_file``; ``run_pass`` runs one pass (under the lock
-    the 30-minute loop shares)."""
-    server = MCPServer("coachbox", instructions=INSTRUCTIONS)
+def _result(content: dict[str, Any], changed: bool) -> types.CallToolResult:
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=json.dumps(content, ensure_ascii=False))],
+        structuredContent=content,
+        meta={"lia/changed": changed},
+    )
 
-    @server.tool()
+
+async def _change(write: Write, work: Callable[[Tempo, date], Outcome]) -> types.CallToolResult:
+    """Run a change; refused, its reason reaches the client (``ToolError``)."""
+    try:
+        outcome = await anyio.to_thread.run_sync(write, work)
+    except ChangeError as exc:
+        raise ToolError(str(exc)) from exc
+    return _result(outcome.model_dump(mode="json"), outcome.changed)
+
+
+def build(state_file: Path, run_pass: Callable[[], None], write: Write) -> MCPServer:
+    """The server over the state in ``state_file``; ``run_pass`` runs one pass and ``write`` one
+    change (under the lock the 30-minute loop shares)."""
+
     def coach_sessions() -> dict[str, Any]:
-        """Les séances que le coach a envoyées (jour ou semaine, heure, durée, contenu) et si
-        elles sont dans le planning."""
+        """Les séances (celles du coach et celles dites en conversation) : id, jour ou semaine,
+        heure, durée, étapes, contenu, et si elles sont dans le planning."""
         return {"sessions": sessions(State.load(state_file))}
 
-    @server.tool()
+    async def save_session(session: Session, id: str | None = None) -> types.CallToolResult:
+        """Enregistrer une séance de course et l'envoyer au planning, tout de suite, sans
+        aperçu. Sans id : une nouvelle séance ; avec l'id d'une séance (coach_sessions) : elle
+        est remplacée en entier. Durée : celle donnée, sinon calculée à partir des étapes. Avec
+        son jour, son heure et une durée, elle est fixe à cette heure ; sinon le planning la
+        place dans sa semaine, de préférence ce jour-là (sans durée, il la garde « à
+        confirmer »). Renvoie l'id, la réponse du planning (tempo), ce qu'il a reçu (sent) et
+        le problème éventuel."""
+
+        def work(tempo: Tempo, today: date) -> Outcome:
+            return service.save(state_file, tempo, today, session, id)
+
+        return await _change(write, work)
+
+    async def delete_session(id: str) -> types.CallToolResult:
+        """Supprimer une séance (son id, coach_sessions) : elle est retirée du planning tout de
+        suite."""
+
+        def work(tempo: Tempo, today: date) -> Outcome:
+            return service.delete(state_file, tempo, today, id)
+
+        return await _change(write, work)
+
     async def check_mail() -> types.CallToolResult:
         """Relire la boîte e-mail du coach maintenant (sinon toutes les 30 minutes) : les
         nouvelles séances partent dans le planning."""
@@ -65,13 +119,14 @@ def build(state_file: Path, run_pass: Callable[[], None]) -> MCPServer:
             "new_emails": len(after.read) - len(before.read),
             "sessions": sessions(after),
         }
-        return types.CallToolResult(
-            content=[types.TextContent(type="text", text=json.dumps(result, ensure_ascii=False))],
-            structuredContent=result,
-            meta={"lia/changed": after.sent != before.sent},
-        )
+        return _result(result, after.sent != before.sent)
 
-    return server
+    tools = [
+        Tool.from_function(fn) for fn in (coach_sessions, save_session, delete_session, check_mail)
+    ]
+    for tool in tools:  # strict tool use: every object closed, the arguments' too
+        tool.parameters["additionalProperties"] = False
+    return MCPServer("coachbox", instructions=INSTRUCTIONS, tools=tools)
 
 
 @dataclass

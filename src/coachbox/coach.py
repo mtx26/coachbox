@@ -1,5 +1,5 @@
-"""The coach's e-mails: their schema (what Gemini returns), its instruction and the element sent
-to Tempo for each session (``create_event`` of Tempo's API, source ``coach``)."""
+"""The coach's e-mails: what Gemini returns for them (its schema and instruction), and the
+element sent to Tempo for each session (``create_event`` of Tempo's API, source ``coach``)."""
 
 import json
 from datetime import date, time, timedelta
@@ -8,6 +8,7 @@ from typing import Annotated, Any, Literal
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationInfo
 
 from coachbox.mail import Mail
+from coachbox.session import Session, minutes, text
 
 SOURCE = "coach"
 
@@ -46,7 +47,10 @@ def _known(value: str, info: ValidationInfo) -> str:
 KnownId = Annotated[str, AfterValidator(_known)]
 
 
-class Session(BaseModel):
+class ReadSession(BaseModel):
+    """A session as Gemini reads it from an e-mail: kept as a ``Session`` without steps (its
+    content stays the coach's words, in ``notes``)."""
+
     model_config = ConfigDict(extra="forbid")
 
     kind: Literal["training", "race"]
@@ -68,14 +72,14 @@ class Session(BaseModel):
 class Reading(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    sessions: list[Session] = Field(description="Sessions, in the order of the week")
+    sessions: list[ReadSession] = Field(description="Sessions, in the order of the week")
     cancelled: list[KnownId] = Field(description="Ids of already received sessions cancelled")
 
 
 def prompt(mail: Mail, known: dict[str, Session]) -> str:
     """What Gemini reads: the e-mail date, the sessions already received, then the e-mail."""
     received = [
-        {"id": ref, **session.model_dump(mode="json", exclude={"replaces"})}
+        {"id": ref, **session.model_dump(mode="json", exclude={"blocks"})}
         for ref, session in known.items()
     ]
     return (
@@ -92,34 +96,36 @@ def monday(day: date) -> date:
 
 def element(ref: str, session: Session, day: date, after: list[str]) -> dict[str, Any]:
     """The ``create_event`` body of the session ``ref`` on ``day`` (a training without its day:
-    a date of its week). A training is flexible in its week (Monday to Monday), its day and time
-    are the coach's suggestions (none without its day), ``after`` the sessions it never
-    precedes. A race is fixed at its start for its duration; without one of them, the window of
-    its day (Tempo keeps it to confirm). Times are local to Tempo (no offset: Tempo reads them
-    in its timezone). A field left empty stays absent: without a duration, Tempo keeps the
-    training to confirm."""
+    a date of its week), its steps written in ``notes``. With its day, its time and a duration
+    (stated, else from its steps), it is fixed at that time for that duration: Tempo never
+    moves it (owner's rule of 21/12, #7). Otherwise a training is flexible in its week (Monday
+    to Monday), its day and time are suggestions (none without its day), ``after`` the sessions
+    it never precedes; a race waits in the window of its day (Tempo keeps it to confirm). Times
+    are local to Tempo (no offset: Tempo reads them in its timezone). A field left empty stays
+    absent: without a duration, Tempo keeps the training to confirm (it refuses a fixed one)."""
     body: dict[str, Any] = {
         "source": SOURCE,
         "external_id": ref,
         "kind": session.kind,
         "title": session.title,
-        "notes": session.notes,
+        "notes": text(session),
     }
     clock = None if session.start_time is None else f"{session.start_time:%H:%M}"
+    duration = minutes(session)
+    if session.day is not None and clock is not None and duration is not None:
+        return body | {
+            "scheduling": "fixed",
+            "start": f"{day}T{clock}",
+            "duration_minutes": duration,
+        }
     if session.kind == "race":
-        if clock is not None and session.duration_minutes is not None:
-            return body | {
-                "scheduling": "fixed",
-                "start": f"{day}T{clock}",
-                "duration_minutes": session.duration_minutes,
-            }
         return body | {  # Tempo keeps it to confirm in the window of its day
             "scheduling": "fixed",
             "window_start": f"{day}T00:00",
             "window_end": f"{day + timedelta(days=1)}T00:00",
         }
-    if session.duration_minutes is not None:
-        body["duration_minutes"] = session.duration_minutes
+    if duration is not None:
+        body["duration_minutes"] = duration
     week = monday(day)
     body |= {
         "scheduling": "flexible",

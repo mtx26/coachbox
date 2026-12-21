@@ -27,8 +27,11 @@ class Tempo:
         proposed)."""
         return str(self._call("create_event", element).get("outcome"))
 
-    def delete(self, ref: str) -> None:
-        self._call("delete_event", {"source": SOURCE, "external_id": ref})
+    def delete(self, ref: str) -> str:
+        """Remove the element; returns what Tempo did: ``deleted``, ``kept`` (the user changed
+        it: Tempo keeps it and tells them) or ``absent``."""
+        result = self._call("delete_event", {"source": SOURCE, "external_id": ref})
+        return "kept" if result.get("kept") else str(result.get("outcome", "deleted"))
 
     def _call(self, name: str, body: dict[str, Any]) -> dict[str, Any]:
         try:

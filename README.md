@@ -1,9 +1,12 @@
 # coachbox
 
 Service personnel et indépendant qui lit les e-mails du coach de course à pied, en extrait les
-séances avec Gemini et les envoie à un destinataire par son API. Aujourd'hui, le seul
-destinataire est Tempo (planning personnel) : coachbox n'en fait pas
-partie, il en est un client autorisé par le jeton d'API, comme tout autre service.
+séances avec Gemini et les envoie à un destinataire par son API. Lia et claude.ai y créent,
+modifient et suppriment aussi des séances structurées (échauffement, blocs répétés, allure ou
+fréquence cardiaque, récupération, retour au calme). Aujourd'hui, le seul destinataire est
+Tempo (planning personnel) : coachbox n'en fait pas partie, il en est un client autorisé par
+le jeton d'API, comme tout autre service. coachbox est le seul émetteur de la source `coach`
+de Tempo.
 
 ## Fonctionnement
 
@@ -32,7 +35,9 @@ Une passe toutes les 30 minutes (`python -m coachbox`) :
    dans le fuseau `COACHBOX_TIMEZONE`. Gemini reçoit aussi les séances déjà reçues depuis le
    lundi de la semaine de l'e-mail : une séance que l'e-mail redonne, changée ou non, reprend
    son identifiant ; une annulation le cite ; un plan qui remplace celui d'une semaine annule
-   les séances de cette semaine qu'il ne contient plus. Aucun lecteur à base de règles.
+   les séances de cette semaine qu'il ne contient plus. Aucun lecteur à base de règles. Une
+   séance lue est gardée comme [séance structurée](#séance-structurée) sans étapes : son
+   contenu reste les mots du coach, dans `notes`.
 4. **Validation.** La réponse doit respecter le schéma : dates réelles, durées positives,
    identifiants de séances réellement donnés. Sinon (ou si Gemini est indisponible, refuse ou
    ne répond pas), l'e-mail reste en attente et sera relu à la passe suivante ; les e-mails
@@ -41,19 +46,25 @@ Une passe toutes les 30 minutes (`python -m coachbox`) :
    sans autre signal que l'avertissement journalisé à chaque passe ; les suivants sont alors
    lus.
 5. **Envoi à Tempo** (`POST /v1/operations/create_event` et `delete_event`, jeton d'API),
-   source `coach`, identifiant externe stable `<Message-ID>#<numéro de la séance dans
-   l'e-mail>` :
-   - entraînement : activité flexible dans sa semaine (lundi → lundi suivant), jour conseillé
-     `suggested_day` et heure conseillée `suggested_time` (préférences), durée
-     `duration_minutes` si elle est connue (sinon Tempo la garde « à confirmer »), ordre
-     `after` : les séances de la même semaine aux jours précédents que Tempo a déjà. Sans
-     jour mais avec sa semaine : flexible dans cette semaine, sans jour ni heure conseillés
-     (Tempo n'accepte une heure conseillée qu'avec un jour) et sans `after` ;
-   - compétition : activité fixe à son heure de départ pour sa durée. Sans heure ou sans
-     durée : envoyée sur la fenêtre de son jour (`window_start` à 0 h, `window_end` à 0 h le
-     lendemain), sans `start` ni `duration_minutes` (l'heure ou la durée connue reste dans
-     le contenu) : Tempo la garde « à confirmer » sur la fenêtre de ce jour et prévient
-     l'utilisateur ;
+   source `coach`, identifiant externe stable : `<Message-ID>#<numéro de la séance dans
+   l'e-mail>`, ou l'identifiant donné à une séance créée en conversation. La durée est celle
+   donnée, sinon celle [calculée à partir des étapes](#séance-structurée). `notes` contient les
+   étapes en texte lisible, puis le contenu :
+   - avec son jour, son heure et une durée, entraînement ou compétition : activité **fixe** à
+     cette heure pour cette durée (`scheduling: fixed`, `start`, `duration_minutes`), que
+     Tempo ne déplace jamais et qui ferme son jour aux entraînements flexibles (règle du
+     21/12, #7) ;
+   - autre entraînement : activité flexible dans sa semaine (lundi → lundi suivant), jour
+     conseillé `suggested_day` et heure conseillée `suggested_time` (préférences), durée
+     `duration_minutes` si elle est connue (sinon Tempo la garde « à confirmer » : il refuse
+     un entraînement fixe sans durée), ordre `after` : les séances de la même semaine aux
+     jours précédents que Tempo a déjà. Sans jour mais avec sa semaine : flexible dans cette
+     semaine, sans jour ni heure conseillés (Tempo n'accepte une heure conseillée qu'avec un
+     jour) et sans `after` ;
+   - compétition sans heure ou sans durée : envoyée sur la fenêtre de son jour
+     (`window_start` à 0 h, `window_end` à 0 h le lendemain), sans `start` ni
+     `duration_minutes` (l'heure ou la durée connue reste dans le contenu) : Tempo la garde
+     « à confirmer » sur la fenêtre de ce jour et prévient l'utilisateur ;
    - correction ⇒ même identifiant renvoyé (Tempo la met à jour sur place) ; annulation ⇒
      `delete_event`. Un élément que l'utilisateur a verrouillé, modifié, terminé ou annulé
      n'est jamais écrasé : Tempo en fait une proposition, coachbox n'a rien de plus à gérer.
@@ -63,25 +74,72 @@ Une passe toutes les 30 minutes (`python -m coachbox`) :
    jour, la semaine) est passé n'est pas envoyée ; une séance sans jour ni semaine, ou une
    compétition sans jour, n'est pas envoyée (journalisé).
 
-L'état (e-mails lus, séances du coach, éléments envoyés) est un fichier JSON,
+L'état (e-mails lus, séances structurées, éléments envoyés) est un fichier JSON,
 `COACHBOX_STATE_FILE` (`/state/state.json`), réécrit en entier puis renommé à chaque étape.
+L'état de coachbox 0.5 est relu tel quel (ses séances, sans étapes, et ce que Tempo a reçu) ;
+à la première passe, seul un entraînement qui a jour, heure et durée est renvoyé, en fixe.
 
 ## Lia et claude.ai
 
 Avec le secret `coachbox_lia_token`, coachbox sert aussi un serveur MCP à Lia, l'assistant de
 la maison ([maison](https://github.com/mtx26/maison)), sur le port 8000 (`/mcp`, Streamable
-HTTP, jeton `Bearer`) : la conversation peut lire ce que le coach a envoyé et
-relancer la lecture de la boîte. Avec le secret `coachbox_claude_token`, claude.ai a les mêmes
-outils, par la porte MCP de la maison qui détient ce jeton. Chaque client a son propre jeton,
-révocable seul : les deux doivent différer (sinon le service s'arrête au démarrage).
+HTTP, jeton `Bearer`). Avec le secret `coachbox_claude_token`, claude.ai a les **mêmes outils
+et les mêmes droits**, par la porte MCP de la maison qui détient ce jeton (décision du 21/12,
+#5). Chaque client a son propre jeton, révocable seul : les deux doivent différer (sinon le
+service s'arrête au démarrage). Les consignes du serveur le disent : une séance du coach se
+crée par `save_session`, jamais dans Tempo directement.
 
-- `coach_sessions` : les séances que décrivent les e-mails du coach (jour ou semaine, heure,
-  durée, contenu, identifiant) et si le planning les a (`in_planning`).
+- `coach_sessions` : les séances (celles des e-mails et celles dites en conversation) avec
+  leur identifiant, leurs étapes et si le planning les a (`in_planning`).
+- `save_session` : enregistre une [séance structurée](#séance-structurée), nouvelle, ou à la
+  place de la séance dont l'identifiant `id` est donné (remplacée en entier), et l'envoie au
+  planning **tout de suite, sans aperçu**. Le résultat donne `id`, la réponse de Tempo
+  (`tempo` : `created`, `updated`, `unchanged`, `proposed` si l'utilisateur l'a modifiée dans
+  Tempo, `refused`), l'élément envoyé (`sent`) et le problème éventuel (`problem` : refus de
+  Tempo avec sa raison, ou Tempo injoignable : la séance part à la passe suivante). Un refus
+  est dit dans la conversation, jamais notifié en plus. Un identifiant inconnu ou une séance
+  dont le jour (ou la semaine) est passé sont refusés, avec la raison.
+- `delete_session` : supprime la séance `id` et la retire du planning tout de suite (`tempo` :
+  `deleted`, `kept` si l'utilisateur l'a modifiée dans Tempo, qui la garde et le prévient).
 - `check_mail` : une passe tout de suite, la même que toutes les 30 minutes (jamais deux à la
-  fois) ; le résultat donne le nombre de nouveaux e-mails lus et les séances, et son `_meta`
-  `lia/changed` dit si ce que Tempo a reçu a changé.
+  fois) ; le résultat donne le nombre de nouveaux e-mails lus et les séances.
 
-Sans aucun de ces secrets, `/mcp` refuse tout ; un jeton inconnu reçoit 401.
+Le `_meta` `lia/changed` d'un résultat dit si l'appel a changé quelque chose : pour
+`save_session` et `delete_session`, la séance, même refusée par Tempo ou en attente de Tempo
+injoignable (si Claude échoue ensuite, Lia ne dit donc pas « Rien n'a été modifié ;
+réessayez » : réessayer l'enregistrerait deux fois) ; pour `check_mail`, ce que Tempo a reçu.
+Une modification et une passe ne se font jamais en même temps. Sans aucun de ces secrets, `/mcp` refuse tout ;
+un jeton inconnu reçoit 401.
+
+### Séance structurée
+
+Le schéma Pydantic `coachbox/session.py` est la source de vérité d'une séance, pour Tempo et
+plus tard pour la montre Garmin (#1) :
+
+- `kind` (`training`, `race`), `title`, `day` (ou, sans jour, `week` : une date de sa
+  semaine), `start_time` (`HH:MM` ou `null`), `duration_minutes` (ou `null`), `notes` ;
+- `blocks` : la séance dans l'ordre, chaque bloc répété `repeat` fois (1 : une fois) avec ses
+  `steps`. Une étape a un `type` (`warmup`, `interval`, `recovery`, `rest`, `cooldown`,
+  `other`), finit après `seconds` ou `meters` (les deux `null` : au bouton Lap), et peut viser
+  une allure (`pace` : `fastest` et `slowest` en secondes par km) et une fréquence cardiaque
+  (`heart_rate` : `low` et `high` en battements par minute), avec une `description`.
+
+Les étapes sont calquées sur les modèles d'entraînement de
+[python-garminconnect](https://github.com/cyberjunky/python-garminconnect) 0.3.22 : un bloc
+répété est un `RepeatGroup`, une étape un `ExecutableStep` (types et conditions de fin de
+Garmin), l'allure un `PaceTarget`, la fréquence cardiaque un `CustomHeartRateTarget`. Une
+seule profondeur de répétition.
+
+Durée calculée : la somme des étapes de chaque bloc multipliée par `repeat`, une distance
+comptée à son allure la plus lente, arrondie à la minute supérieure. Une étape sans durée
+connue (une distance sans allure, le bouton Lap) ou une séance sans étapes : durée inconnue.
+
+Le schéma est compatible avec les outils stricts de l'API Claude (`strict: true`, utile pour
+la lecture des e-mails par Claude, #6) : objets fermés (`additionalProperties: false`), aucun
+schéma récursif, aucune borne numérique ni de longueur dans le schéma (Pydantic les vérifie
+après coup), tous les champs requis (`null` ou vide quand inconnu) ; les quatre outils
+ensemble restent sous les limites d'une requête (24 paramètres facultatifs, 16 unions). Un
+test le vérifie.
 
 ## Problèmes et surveillance
 
@@ -165,6 +223,17 @@ s'arrête au démarrage en le nommant.
 - Journaux : une ligne par e-mail lu (identifiant, nombre de séances), par élément envoyé
   (résultat de Tempo : `created`, `updated`, `unchanged`, `proposed`) et par refus ou attente
   (raison). Jamais le contenu d'un e-mail.
+- Retour à 0.5.0 : 0.5.0 ne relit pas l'état des versions suivantes (étapes des séances).
+  Service arrêté, convertir l'état puis déployer 0.5.0 :
+
+  ```sh
+  jq '.sent as $sent | .sessions |= with_entries(.value |= del(.blocks) + {replaces: null} | .value += ($sent[.key].element // {} | {notes, duration_minutes} | del(..|nulls)))' state.json > state.0.5.json && mv state.0.5.json state.json
+  ```
+
+  Chaque séance garde les notes et la durée que Tempo a reçues (les étapes en texte, la durée
+  calculée) : 0.5.0, qui les envoie telles quelles, ne renvoie qu'un entraînement fixe, une
+  fois, en flexible à son jour et son heure conseillés. Les étapes sont perdues dans
+  coachbox, ainsi que celles d'une séance que Tempo n'a jamais reçue.
 - Relire tout depuis le début : arrêter le service et supprimer le fichier d'état. Les
   e-mails des 14 derniers jours (envoyés depuis `COACHBOX_SINCE` s'il est réglé) sont relus ;
   Tempo met à jour sur place les séances déjà connues (même identifiant). L'identifiant dépend
@@ -193,7 +262,8 @@ Vérifier la boîte et, au besoin, en donner les séances dans la conversation d
 
 Un type = un schéma Pydantic, sa consigne et sa conversion en éléments du destinataire, comme
 `coachbox/coach.py` ; `coachbox/gemini.py` lit n'importe quel schéma. Seul le type « coach »
-existe (les entraînements Garmin viendront plus tard, hors périmètre).
+existe ; ses séances deviennent des séances structurées (`coachbox/session.py`). L'envoi des
+entraînements à Garmin viendra plus tard (#1).
 
 ## Développement
 

@@ -1,7 +1,7 @@
 [project]
 name = "coachbox"
-version = "0.5.0"
-description = "Reads the coach's e-mails with Gemini and sends the sessions to Tempo's API; MCP server for Lia"
+version = "0.6.0"
+description = "Reads the coach's e-mails with Gemini and sends the sessions to Tempo's API; MCP server for Lia and claude.ai (structured sessions)"
 license = "MIT"
 requires-python = ">=3.13,<3.14"
 dependencies = [

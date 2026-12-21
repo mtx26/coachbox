@@ -1,7 +1,12 @@
-"""A pass with simulated Gemini answers and a simulated Tempo API: what Tempo receives."""
+"""A pass with simulated Gemini answers and a simulated Tempo API: what Tempo receives; a
+session saved or deleted in conversation; the state of coachbox 0.5.0."""
 
 import json
 import logging
+import re
+import shutil
+import subprocess
+from collections.abc import Callable
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,7 +21,8 @@ from coachbox.coach import Reading
 from coachbox.gemini import Gemini
 from coachbox.mail import Mail
 from coachbox.notify import Notifier
-from coachbox.service import State, deliver, run_once
+from coachbox.service import Outcome, State, delete, deliver, past, run_once, save
+from coachbox.session import Session
 from coachbox.tempo import Tempo
 
 TODAY = date(2026, 11, 20)  # a Friday
@@ -59,12 +65,14 @@ class Models:
 
 
 class Api:
-    """Tempo's ``/v1/operations``: the calls received; ``down`` answers 503, ``refused`` 422."""
+    """Tempo's ``/v1/operations``: the calls received; ``down`` answers 503, ``refused`` 422 (by
+    external id, ``*`` for any), ``kept`` a removal Tempo keeps (the user changed it)."""
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.down = False
         self.refused: dict[str, str] = {}
+        self.kept: set[str] = set()
 
     def __call__(self, request: httpx2.Request) -> httpx2.Response:
         assert request.headers["Authorization"] == "Bearer token"
@@ -72,10 +80,14 @@ class Api:
             return httpx2.Response(503)
         body = json.loads(request.content)
         name = request.url.path.removeprefix("/v1/operations/")
-        if (reason := self.refused.get(body["external_id"])) is not None:
+        ref = body["external_id"]
+        if (reason := self.refused.get(ref) or self.refused.get("*")) is not None:
             return httpx2.Response(422, json={"detail": reason})
         self.calls.append((name, body))
-        return httpx2.Response(200, json={"ok": True, "result": {"outcome": "created"}})
+        result: dict[str, Any] = {"outcome": "created"}
+        if name == "delete_event":
+            result = {"activity": {}, "kept": True} if ref in self.kept else {"deleted": "a1"}
+        return httpx2.Response(200, json={"ok": True, "result": result})
 
 
 class Box:
@@ -100,15 +112,17 @@ class Box:
         self.mails.append(Mail(id_, TODAY, text, subject))
         self.models.answers += answers
 
-    def run(self) -> list[tuple[str, dict[str, Any]]]:
-        """One pass; the calls Tempo received during it."""
-        before = len(self.api.calls)
-        http = httpx2.Client(
+    def http(self) -> httpx2.Client:
+        return httpx2.Client(
             base_url="http://tempo",
             headers={"Authorization": "Bearer token"},
             transport=httpx2.MockTransport(self.api),
         )
-        with http:
+
+    def run(self) -> list[tuple[str, dict[str, Any]]]:
+        """One pass; the calls Tempo received during it."""
+        before = len(self.api.calls)
+        with self.http() as http:
             self.failure = run_once(
                 self,
                 Gemini(SimpleNamespace(models=self.models), "m"),
@@ -118,6 +132,11 @@ class Box:
                 self.notify,
             )
         return self.api.calls[before:]
+
+    def say(self, edit: Callable[[Path, Tempo], Outcome]) -> Outcome:
+        """A change made in conversation (Lia, claude.ai): its outcome."""
+        with self.http() as http:
+            return edit(self.path, Tempo(http))
 
     def notify(self, message: str) -> None:
         if self.ha_down:
@@ -233,6 +252,7 @@ def test_a_correction_updates_and_a_cancellation_deletes(box: Box) -> None:
         ("create_event", element("m1#1", "Footing", "2026-11-25", duration_minutes=60))
     ]
     assert '"id": "m1#1"' in box.models.prompts[1]  # the sessions already received
+    assert '"blocks"' not in box.models.prompts[1]  # Gemini reads what it can write
     box.receive("m3", answer(cancelled=("m1#2",)), text="Pas de fractionné vendredi")
     assert box.run() == [("delete_event", {"source": "coach", "external_id": "m1#2"})]
 
@@ -303,7 +323,7 @@ def test_a_training_without_a_day_is_flexible_in_the_week_stated(
     box.receive(
         "plan",
         answer(
-            session("Fractionné", None, week="2026-11-26", start_time="18:00"),
+            session("Fractionné", None, week="2026-11-26", start_time="18:00", duration_minutes=60),
             session("Footing", None, week="2026-11-12"),  # a past week
             session("Côtes", None),  # no week either
             session("Cross", None, kind="race", week="2026-11-26"),  # a race needs its day
@@ -311,8 +331,11 @@ def test_a_training_without_a_day_is_flexible_in_the_week_stated(
         text="Semaine du 23/11 : un fractionné à 18h, le jour que tu veux",
     )
     with caplog.at_level(logging.WARNING):
-        # No suggested day, hence no suggested time (Tempo takes one only with a day).
-        assert box.run() == [("create_event", element("plan#1", "Fractionné", None))]
+        # No suggested day, hence no suggested time (Tempo takes one only with a day), nor
+        # fixed: its time has no day.
+        assert box.run() == [
+            ("create_event", element("plan#1", "Fractionné", None, duration_minutes=60))
+        ]
     assert [r.getMessage() for r in caplog.records] == [
         "coach session without a clear day (or week), not sent: plan"
     ] * 2
@@ -533,3 +556,226 @@ def test_home_assistant_s_notifier_receives_the_problem() -> None:
             },
         )
     ]
+
+
+def said(title: str, day: str | None, **fields: Any) -> Session:
+    """A session said in conversation (invented)."""
+    return Session.model_validate(
+        {
+            "kind": "training",
+            "title": title,
+            "day": day,
+            "week": None,
+            "start_time": None,
+            "duration_minutes": None,
+            "blocks": [],
+            "notes": "",
+        }
+        | fields
+    )
+
+
+def test_a_session_said_in_conversation_reaches_tempo_at_once_and_keeps_its_id(
+    box: Box,
+) -> None:
+    footing = said("Footing", "2026-11-24", start_time="07:00", duration_minutes=45)
+    first = box.say(lambda path, tempo: save(path, tempo, TODAY, footing))
+    fixed = {
+        "source": "coach",
+        "external_id": first.id,
+        "kind": "training",
+        "title": "Footing",
+        "notes": "",
+        "scheduling": "fixed",
+        "start": "2026-11-24T07:00",
+        "duration_minutes": 45,
+    }
+    assert box.api.calls == [("create_event", fixed)]
+    assert (first.tempo, first.sent, first.problem, first.changed) == ("created", fixed, None, True)
+
+    moved = said("Footing", "2026-11-25", duration_minutes=45)  # no time: Tempo places it
+    again = box.say(lambda path, tempo: save(path, tempo, TODAY, moved, first.id))
+    assert again.id == first.id and again.tempo == "created"
+    assert box.api.calls[1] == (
+        "create_event",
+        element(first.id, "Footing", "2026-11-25") | {"duration_minutes": 45},
+    )
+    assert list(State.load(box.path).sessions) == [first.id]  # replaced, never duplicated
+
+    same = box.say(lambda path, tempo: save(path, tempo, TODAY, moved, first.id))
+    assert (same.tempo, same.changed, len(box.api.calls)) == (None, False, 2)  # nothing new
+
+    gone = box.say(lambda path, tempo: delete(path, tempo, TODAY, first.id))
+    assert box.api.calls[2] == ("delete_event", {"source": "coach", "external_id": first.id})
+    assert (gone.id, gone.tempo, gone.sent, gone.changed) == (first.id, "deleted", None, True)
+    assert State.load(box.path).sessions == {} and State.load(box.path).sent == {}
+
+
+def test_a_removal_tempo_keeps_is_said(box: Box) -> None:
+    saved = box.say(lambda path, tempo: save(path, tempo, TODAY, said("Footing", "2026-11-24")))
+    box.api.kept.add(saved.id)  # the user changed it in Tempo
+    assert box.say(lambda path, tempo: delete(path, tempo, TODAY, saved.id)).tempo == "kept"
+
+
+@pytest.mark.parametrize(
+    ("edit", "error"),
+    [
+        (
+            lambda path, tempo: save(path, tempo, TODAY, said("Footing", "2026-11-25"), "m9#1"),
+            "inconnue",
+        ),
+        (lambda path, tempo: delete(path, tempo, TODAY, "m9#1"), "inconnue"),
+        (lambda path, tempo: save(path, tempo, TODAY, said("Footing", "2026-11-19")), "passé"),
+        (
+            lambda path, tempo: save(path, tempo, TODAY, said("Côtes", None, week="2026-11-12")),
+            "passé",
+        ),
+    ],
+)
+def test_an_unknown_id_or_a_past_day_is_refused_in_conversation(
+    box: Box, edit: Callable[[Path, Tempo], Outcome], error: str
+) -> None:
+    with pytest.raises(ValueError, match=error):
+        box.say(edit)
+    assert box.api.calls == [] and State.load(box.path).sessions == {}
+
+
+def test_a_week_is_past_from_the_next_monday() -> None:
+    weekly = said("Côtes", None, week="2026-11-18")  # the week of Monday 16/11
+    assert not past(weekly, date(2026, 11, 22))
+    assert past(weekly, date(2026, 11, 23))
+    assert past(said("Footing", "2026-11-19"), TODAY) and not past(
+        said("Footing", "2026-11-20"), TODAY
+    )
+
+
+def test_a_refusal_in_conversation_is_answered_and_never_notified(box: Box) -> None:
+    box.api.refused["*"] = "fenêtre plus courte que la durée"
+    refused = box.say(lambda path, tempo: save(path, tempo, TODAY, said("Footing", "2026-11-24")))
+    assert refused.tempo == "refused" and refused.sent is not None
+    assert refused.problem == (
+        "Séance du coach « Footing » (24/11) : le planning l'a refusée "
+        "(fenêtre plus courte que la durée)."
+    )
+    box.run()
+    assert box.notified == []  # already told in the conversation
+
+
+def test_without_tempo_a_session_said_in_conversation_waits_for_the_next_pass(box: Box) -> None:
+    box.api.down = True
+    waiting = box.say(lambda path, tempo: save(path, tempo, TODAY, said("Footing", "2026-11-24")))
+    assert (waiting.tempo, waiting.sent) == (None, None)
+    assert waiting.problem == (
+        "Le planning est injoignable (Tempo: HTTP 503) : la séance part à la prochaine passe."
+    )
+    box.api.down = False
+    assert box.run() == [("create_event", element(waiting.id, "Footing", "2026-11-24"))]
+
+
+def test_a_session_saved_or_deleted_is_a_change_whatever_tempo_did(box: Box) -> None:
+    """Claude failing after the call, Lia says « Rien n'a été modifié ; réessayez » unless the
+    call changed something (``lia/changed``): a session saved in coachbox would be saved twice
+    and sent twice at the next pass."""
+    footing = said("Footing", "2026-11-24")
+    box.api.down = True
+    waiting = box.say(lambda path, tempo: save(path, tempo, TODAY, footing))
+    gone = box.say(lambda path, tempo: delete(path, tempo, TODAY, waiting.id))
+    pending = box.say(lambda path, tempo: save(path, tempo, TODAY, footing))
+    box.api.down = False
+    sent = box.say(lambda path, tempo: save(path, tempo, TODAY, footing, pending.id))  # the same
+    box.api.refused["*"] = "fenêtre plus courte que la durée"
+    refused = box.say(lambda path, tempo: save(path, tempo, TODAY, said("Côtes", "2026-11-25")))
+    assert [o.changed for o in (waiting, gone, pending, sent, refused)] == [True] * 5
+    assert box.api.calls == [("create_event", element(pending.id, "Footing", "2026-11-24"))]
+
+
+def test_the_state_of_coachbox_0_5_0_is_kept_and_a_timed_training_becomes_fixed(
+    box: Box,
+) -> None:
+    """A state written by coachbox 0.5.0 (invented e-mails): six sessions, all in Tempo."""
+    shutil.copy(Path(__file__).with_name("v0.5.0-state.json"), box.path)
+    before = json.loads(box.path.read_text(encoding="utf-8"))
+    # Only the training with its day, time and duration changes: fixed at its time.
+    assert box.run() == [
+        (
+            "create_event",
+            {
+                "source": "coach",
+                "external_id": "m1#2",
+                "kind": "training",
+                "title": "Fractionné",
+                "notes": "6 x 1000m r 2'",
+                "scheduling": "fixed",
+                "start": "2026-11-26T18:00",
+                "duration_minutes": 60,
+            },
+        )
+    ]
+    state = State.load(box.path)
+    assert state.read == before["read"]
+    assert list(state.sessions) == list(before["sessions"])  # none lost, the past one kept
+    assert all(s.blocks == [] for s in state.sessions.values())
+    assert {
+        ref: s.model_dump(mode="json", exclude={"blocks"}) for ref, s in state.sessions.items()
+    } == {
+        ref: {k: v for k, v in s.items() if k != "replaces"}
+        for ref, s in before["sessions"].items()
+    }
+    assert sorted(state.sent) == sorted(before["sent"]) and all(
+        s.known for s in state.sent.values()
+    )
+    assert box.run() == []  # then nothing more
+
+
+def step(kind: str, **fields: Any) -> dict[str, Any]:
+    return {
+        "type": kind,
+        "seconds": None,
+        "meters": None,
+        "pace": None,
+        "heart_rate": None,
+        "description": "",
+    } | fields
+
+
+def test_the_way_back_to_0_5_0_keeps_the_notes_and_duration_tempo_has(box: Box) -> None:
+    """The README's conversion of the state for coachbox 0.5.0, which sends a session's notes
+    and duration as they are: kept as Tempo has them (the steps in words, the duration from the
+    steps), 0.5.0 sends again only what it cannot keep (a fixed training: flexible)."""
+    intervals = said(
+        "Fractionné",
+        "2026-11-26",
+        start_time="18:30",
+        notes="Sur piste.",
+        blocks=[
+            {
+                "repeat": 6,
+                "steps": [
+                    step("interval", meters=1000, pace={"fastest": 225, "slowest": 235}),
+                    step("recovery", seconds=120),
+                ],
+            }
+        ],
+    )
+    saved = box.say(lambda path, tempo: save(path, tempo, TODAY, intervals))
+    readme = Path(__file__).parents[1].joinpath("README.md").read_text(encoding="utf-8")
+    match = re.search(r"jq '([^']+)' state\.json > state\.0\.5\.json", readme)
+    assert match is not None
+    converted = subprocess.run(  # noqa: S603 - the README's own filter, on a test state
+        [str(shutil.which("jq")), match[1], str(box.path)],
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    assert json.loads(converted.stdout)["sessions"] == {
+        saved.id: {
+            "kind": "training",
+            "title": "Fractionné",
+            "day": "2026-11-26",
+            "week": None,
+            "start_time": "18:30:00",
+            "duration_minutes": 36,
+            "notes": "6 x (Effort 1000 m à 3:45-3:55/km ; Récupération 2 min)\n\nSur piste.",
+            "replaces": None,
+        }
+    }
