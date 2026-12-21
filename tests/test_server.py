@@ -64,7 +64,7 @@ class Planning:
 
     def write(self, work: Callable[[Tempo, date], Outcome]) -> Outcome:
         with httpx2.Client(base_url="http://tempo", transport=httpx2.MockTransport(self)) as http:
-            return work(Tempo(http), TODAY)
+            return work(Tempo(http, "flexible"), TODAY)
 
 
 def unused(work: Callable[[Tempo, date], Outcome]) -> Outcome:
@@ -184,17 +184,30 @@ def test_settings_refuse_one_token_for_lia_and_claude(required: pytest.MonkeyPat
 def test_home_assistant_s_settings_have_defaults(required: pytest.MonkeyPatch) -> None:
     settings = Settings()
     assert (settings.ha_url, settings.ha_notify_token) == (None, None)  # optional
-    assert (settings.ha_notify_service, settings.ha_timeout) == ("script.notifier", 30.0)
+    assert (settings.ha_notify_service, settings.ha_timeout) == ("notify.notify", 30.0)
+    assert settings.ha_notify_title == "coachbox"
     assert (settings.garmin, settings.garmin_timeout) == (True, 180.0)
-    required.setenv("COACHBOX_HA_NOTIFY_SERVICE", "script.notifier_coach")
+    required.setenv("COACHBOX_HA_NOTIFY_SERVICE", "notify.supernotify")
+    required.setenv("COACHBOX_HA_NOTIFY_TITLE", "Entraînement")
     required.setenv("COACHBOX_HA_TIMEOUT", "10")
     required.setenv("COACHBOX_GARMIN", "false")  # never sent, even with the integration
     required.setenv("COACHBOX_GARMIN_TIMEOUT", "300")
     settings = Settings()
-    assert (settings.ha_notify_service, settings.ha_timeout) == ("script.notifier_coach", 10.0)
+    assert (settings.ha_notify_service, settings.ha_timeout) == ("notify.supernotify", 10.0)
+    assert settings.ha_notify_title == "Entraînement"
     assert (settings.garmin, settings.garmin_timeout) == (False, 300.0)
-    required.setenv("COACHBOX_HA_NOTIFY_SERVICE", "notifier")  # <domain>.<service>
-    with pytest.raises(ValidationError, match="ha_notify_service"):
+    for other in ("script.notifier", "notifier"):  # a notify.* service only
+        required.setenv("COACHBOX_HA_NOTIFY_SERVICE", other)
+        with pytest.raises(ValidationError, match="ha_notify_service"):
+            Settings()
+
+
+def test_the_coach_s_days_are_preferences_unless_set_fixed(required: pytest.MonkeyPatch) -> None:
+    assert Settings().coach_days == "flexible"
+    required.setenv("COACHBOX_COACH_DAYS", "fixed")
+    assert Settings().coach_days == "fixed"
+    required.setenv("COACHBOX_COACH_DAYS", "strict")
+    with pytest.raises(ValidationError, match="coach_days"):
         Settings()
 
 

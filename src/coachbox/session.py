@@ -105,7 +105,7 @@ class Session(BaseModel):
     start_time: time | None = Field(
         description="Its time (HH:MM), else null. With its day and a duration (stated or from "
         "its steps), it is fixed in the planning at that time; otherwise the planning places it "
-        "in its week, preferably on its day"
+        "on its day, or in its week preferably on its day, as coachbox is set"
     )
     duration_minutes: Positive | None = Field(
         description="Total duration in minutes when stated, else null (computed from the steps)"

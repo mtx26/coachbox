@@ -28,6 +28,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from coachbox import garmin
 from coachbox.claude import Claude
+from coachbox.coach import CoachDays
 from coachbox.mail import Mailbox
 from coachbox.notify import Notifier
 from coachbox.server import Health, app, build
@@ -64,6 +65,9 @@ class Settings(BaseSettings):
     """Docker secret ``coachbox_anthropic_api_key``: the key of the Claude API, Lia's (its secret
     ``lia_anthropic_api_key``)."""
     claude_model: str = "claude-sonnet-5-5"
+    coach_days: CoachDays = "flexible"
+    """How the coach's day of a training reaches Tempo: ``flexible``, a preference (Tempo places
+    it in its week); ``fixed``, a constraint (Tempo chooses only its time that day)."""
     timezone: str = "Europe/Brussels"
     """Tempo's timezone: the day that is « today » (past sessions are not sent) and the day of
     an e-mail."""
@@ -80,9 +84,12 @@ class Settings(BaseSettings):
     ha_notify_token: SecretStr | None = None
     """Docker secret ``coachbox_ha_notify_token``, optional: a long-lived access token of Home
     Assistant (a user without administrator rights is enough)."""
-    ha_notify_service: str = Field("script.notifier", pattern=r"^\w+\.\w+$")
-    """The Home Assistant service that notifies a problem, ``<domain>.<service>``: it takes the
-    fields ``title``, ``message``, ``sujet`` and ``urgence``."""
+    ha_notify_service: str = Field("notify.notify", pattern=r"^notify\.\w+$")
+    """The Home Assistant service that notifies a problem, ``notify.<service>`` (a phone's
+    ``notify.mobile_app_*``, a notification intermediary...), in the format of the Companion
+    App."""
+    ha_notify_title: str = "coachbox"
+    """The title of the notifications."""
     ha_timeout: float = Field(30.0, gt=0)
     """Seconds Home Assistant may take to answer a notification or ``GET /api/config``."""
     garmin: bool = True
@@ -144,12 +151,12 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
                     timeout=settings.ha_timeout,
                 )
             )
-            notify = Notifier(ha, settings.ha_notify_service)
+            notify = Notifier(ha, settings.ha_notify_service, settings.ha_notify_title)
             if settings.garmin:
                 to_garmin = garmin.Sync(ha, settings.garmin_timeout)
 
         def write_now(work: Callable[[Tempo, date], Outcome]) -> Outcome:
-            return work(Tempo(http), datetime.now(tz).date())
+            return work(Tempo(http, settings.coach_days), datetime.now(tz).date())
 
         def write(work: Callable[[Tempo, date], Outcome]) -> Outcome:
             with lock:
@@ -170,7 +177,7 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
                         mailbox,
                         claude,
                         tools,
-                        Tempo(http),
+                        Tempo(http, settings.coach_days),
                         settings.state_file,
                         today,
                         notify,

@@ -162,15 +162,15 @@ WEEK = {"window_start": "2026-11-23T00:00", "window_end": "2026-11-30T00:00"}
 
 def test_with_its_day_and_time_a_training_is_fixed_for_its_duration() -> None:
     timed = session(start_time="18:30")
-    assert coach.element("s1", timed, date(2026, 11, 26), ["s0"]) == body(
+    assert coach.element("s1", timed, date(2026, 11, 26), ["s0"], "flexible") == body(
         scheduling="fixed", start="2026-11-26T18:30", duration_minutes=61
     )
     given = session(start_time="18:30", duration_minutes=75)
-    assert coach.element("s1", given, date(2026, 11, 26), [])["duration_minutes"] == 75
+    assert coach.element("s1", given, date(2026, 11, 26), [], "flexible")["duration_minutes"] == 75
 
 
 def test_without_its_time_a_training_is_flexible_with_its_suggested_day() -> None:
-    assert coach.element("s1", session(), date(2026, 11, 26), ["s0"]) == body(
+    assert coach.element("s1", session(), date(2026, 11, 26), ["s0"], "flexible") == body(
         scheduling="flexible",
         duration_minutes=61,
         **WEEK,
@@ -182,7 +182,7 @@ def test_without_its_time_a_training_is_flexible_with_its_suggested_day() -> Non
 def test_a_time_without_any_duration_stays_a_suggested_time() -> None:
     # Tempo refuses a fixed training without its duration: flexible, to confirm.
     unknown = session(start_time="18:30", blocks=[], notes="")
-    assert coach.element("s1", unknown, date(2026, 11, 26), []) == {
+    assert coach.element("s1", unknown, date(2026, 11, 26), [], "flexible") == {
         "source": "coach",
         "external_id": "s1",
         "kind": "training",

@@ -18,7 +18,7 @@ flowchart LR
     coachbox -->|create_event, delete_event| tempo[Tempo]
     coachbox -->|workout services, best effort| hag[Home Assistant: Garmin Connect integration]
     hag --> garmin[Garmin Connect, then the watch]
-    coachbox -->|problems, once| ha[Home Assistant script.notifier]
+    coachbox -->|problems, once| ha[Home Assistant notify service]
 ```
 
 ## Install

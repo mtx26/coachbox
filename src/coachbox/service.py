@@ -21,12 +21,13 @@ The state (a JSON file in the service's volume) keeps:
   session is removed) or refused to remove, Home Assistant's Garmin integration needing its
   owner (``garmin``).
 
-Tempo receives what differs: a new or changed element (``create_event``), a removed one
-(``delete_event``). Tempo unavailable: the rest waits for the next pass. A refusal (422) is
-logged with Tempo's reason and not sent again until the session changes. A session whose day
-is past is not sent; without a day, a training is sent flexible in the week the coach states
-(not sent once that week is past), any other session is not kept. A training with a day never
-starts before the end of the sessions of its week on earlier days that Tempo has (``after``).
+Tempo receives what differs: a new or changed element (``create_event``; a change of
+``COACHBOX_COACH_DAYS`` changes it too), a removed one (``delete_event``). Tempo unavailable:
+the rest waits for the next pass. A refusal (422) is logged with Tempo's reason and not sent
+again until the session changes. A session whose day is past is not sent; without a day, a
+training is sent flexible in the week the coach states (not sent once that week is past), any
+other session is not kept. A training with a day never starts before the end of the sessions
+of its week on earlier days that Tempo has (``after``).
 """
 
 import logging
@@ -157,7 +158,7 @@ def deliver(state: State, tempo: Tempo, today: date, save: Callable[[], None]) -
                 and (sent := state.sent.get(other)) is not None
                 and sent.known
             ]
-        element = coach.element(ref, session, day, after)
+        element = coach.element(ref, session, day, after, tempo.days)
         previous = state.sent.get(ref)
         if previous is not None and previous.element == element:
             continue

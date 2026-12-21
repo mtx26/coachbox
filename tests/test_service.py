@@ -20,6 +20,7 @@ from mcp.server.mcpserver import MCPServer
 
 from coachbox import coach
 from coachbox.claude import Claude
+from coachbox.coach import CoachDays
 from coachbox.garmin import SETUP, Sync
 from coachbox.mail import Mail
 from coachbox.notify import Notifier
@@ -40,6 +41,8 @@ from coachbox.tempo import Tempo
 
 TODAY = date(2026, 11, 20)  # a Friday
 WEEK = {"window_start": "2026-11-23T00:00", "window_end": "2026-11-30T00:00"}
+ON_24 = {"window_start": "2026-11-24T00:00", "window_end": "2026-11-25T00:00"}
+"""The window of a training on its day, Tuesday 24/11 (``COACHBOX_COACH_DAYS=fixed``)."""
 
 
 def session(title: str, day: str | None, **fields: Any) -> dict[str, Any]:
@@ -95,6 +98,8 @@ class Box:
         self.failure: str | None = None
         self.ha = FakeHomeAssistant()
         self.garmin = Sync(self.ha.client(), timeout=180.0)
+        self.days: CoachDays = "flexible"
+        """``COACHBOX_COACH_DAYS``."""
 
     def fetch(self, since: date, today: date) -> list[Mail]:
         assert (since, today) == (date(2026, 11, 6), TODAY)
@@ -123,7 +128,7 @@ class Box:
         """One pass; the calls Tempo received during it."""
         before = len(self.api.calls)
         with self.http() as http:
-            tempo = Tempo(http)
+            tempo = Tempo(http, self.days)
 
             def tools(week: date) -> MCPServer:
                 # As in the process: the pass's own tools change at once (it holds the lock).
@@ -138,7 +143,7 @@ class Box:
     def say(self, edit: Callable[[Path, Tempo], Outcome]) -> Outcome:
         """A change made in conversation (Lia, claude.ai): its outcome."""
         with self.http() as http:
-            return edit(self.path, Tempo(http))
+            return edit(self.path, Tempo(http, self.days))
 
     def tell(self, fields: dict[str, Any], ref: str | None = None) -> Outcome:
         """A session saved in conversation: its outcome."""
@@ -455,6 +460,41 @@ def test_a_training_without_a_day_is_flexible_in_the_week_stated(box: Box) -> No
     assert saved.sent == element(saved.id, "Fractionné", None, duration_minutes=60)
 
 
+def test_with_fixed_coach_days_tempo_places_a_training_on_its_day_and_chooses_the_time(
+    box: Box,
+) -> None:
+    """``COACHBOX_COACH_DAYS=fixed``: the coach's day is a constraint (a window of that day), its
+    time stays a preference. A training with its time and a duration stays fixed at that time,
+    one known by its week stays flexible in that week."""
+    box.days = "fixed"
+    footing = box.tell(session("Footing", "2026-11-24", start_time="18:00")).id
+    track = box.tell(session("Piste", "2026-11-26", start_time="18:30", duration_minutes=60)).id
+    hills = box.tell(session("Côtes", None, week="2026-11-26")).id
+    assert [body for _, body in box.api.calls] == [
+        element(footing, "Footing", "2026-11-24", suggested_time="18:00") | ON_24,
+        {
+            "source": "coach",
+            "external_id": track,
+            "kind": "training",
+            "title": "Piste",
+            "notes": "",
+            "scheduling": "fixed",
+            "start": "2026-11-26T18:30",
+            "duration_minutes": 60,
+        },
+        element(hills, "Côtes", None),
+    ]
+
+
+def test_changing_the_coach_days_sends_tempo_the_new_window_at_the_next_pass(box: Box) -> None:
+    ref = box.tell(session("Footing", "2026-11-24")).id
+    box.days = "fixed"
+    assert box.run() == [("create_event", element(ref, "Footing", "2026-11-24") | ON_24)]
+    assert box.run() == []
+    box.days = "flexible"
+    assert box.run() == [("create_event", element(ref, "Footing", "2026-11-24"))]
+
+
 def test_a_refused_session_is_not_sent_again_nor_followed(box: Box) -> None:
     box.api.refused["*"] = "fenêtre plus courte que la durée"
     box.tell(session("Footing", "2026-11-24"))
@@ -506,11 +546,14 @@ def test_a_refused_session_whose_day_is_past_is_no_longer_a_problem(box: Box) ->
     assert list(problems(box)) == [ref]
     state = State.load(box.path)
     with box.http() as http:
-        deliver(state, Tempo(http), date(2026, 11, 25), lambda: state.save(box.path))
+        deliver(state, Tempo(http, box.days), date(2026, 11, 25), lambda: state.save(box.path))
     assert problems(box) == {}
 
 
-def test_home_assistant_s_notifier_receives_the_problem() -> None:
+def test_a_problem_is_notified_in_the_format_of_the_companion_app() -> None:
+    """A ``notify.*`` service of Home Assistant, e.g. a notification intermediary: grouped and
+    tagged ``coach`` (a new problem replaces the last one shown), with a sound by day
+    (``active``)."""
     received: list[tuple[str, dict[str, Any]]] = []
 
     def ha(request: httpx2.Request) -> httpx2.Response:
@@ -518,15 +561,18 @@ def test_home_assistant_s_notifier_receives_the_problem() -> None:
         return httpx2.Response(200, json=[])
 
     with httpx2.Client(base_url="http://ha", transport=httpx2.MockTransport(ha)) as http:
-        Notifier(http, "script.notifier_coach")("Séance refusée")
+        Notifier(http, "notify.mobile_app_phone", "Entraînement")("Séance refusée")
     assert received == [
         (
-            "/api/services/script/notifier_coach",
+            "/api/services/notify/mobile_app_phone",
             {
-                "title": "coachbox",
+                "title": "Entraînement",
                 "message": "Séance refusée",
-                "sujet": "coach",
-                "urgence": "important",
+                "data": {
+                    "group": "coach",
+                    "tag": "coach",
+                    "push": {"interruption-level": "active"},
+                },
             },
         )
     ]

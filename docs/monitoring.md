@@ -27,10 +27,21 @@ came from the coach.
 ## Notifications
 
 With `COACHBOX_HA_URL` and the secret `coachbox_ha_notify_token` (a long-lived access token of
-Home Assistant), each new problem is sent **once** to Home Assistant's notification gateway,
-the service `COACHBOX_HA_NOTIFY_SERVICE`, by default the script `script.notifier` (`POST
-/api/services/script/notifier`, fields `title` « coachbox », `message` the reason, `sujet`
-« coach », `urgence` « important »).
+Home Assistant), each new problem is sent **once** to the Home Assistant service
+`COACHBOX_HA_NOTIFY_SERVICE`, `notify.notify` by default, in the format of the
+[Companion App](https://companion.home-assistant.io/docs/notifications/notifications-basic/):
+
+```http
+POST /api/services/notify/notify
+{"title": "coachbox", "message": "<the reason>",
+ "data": {"group": "coach", "tag": "coach", "push": {"interruption-level": "active"}}}
+```
+
+- `title`: `COACHBOX_HA_NOTIFY_TITLE`.
+- `group` « coach » groups coachbox's notifications; `tag` « coach » makes a new problem
+  replace the last one shown.
+- `push.interruption-level` « active »: with a sound. coachbox has no rule of its own for the
+  night: point `COACHBOX_HA_NOTIFY_SERVICE` at a notification intermediary for that.
 
 The problems notified are kept in the state (`notified`): no duplicate, even after a restart. A
 new reason for the same problem is notified again. A notification that fails (Home Assistant
