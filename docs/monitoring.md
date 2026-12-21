@@ -26,26 +26,42 @@ came from the coach.
 
 ## Notifications
 
-With `COACHBOX_HA_URL` and the secret `coachbox_ha_notify_token` (a long-lived access token of
-Home Assistant), each new problem is sent **once** to the Home Assistant service
-`COACHBOX_HA_NOTIFY_SERVICE`, `notify.notify` by default, in the format of the
-[Companion App](https://companion.home-assistant.io/docs/notifications/notifications-basic/):
+With `COACHBOX_HA_URL`, the secret `coachbox_ha_notify_token` (a long-lived access token of
+Home Assistant) and at least one phone in `COACHBOX_HA_NOTIFY_PHONES`, each new problem is sent
+**once** to each phone, through its Home Assistant service `notify.mobile_app_<device>`, in the
+format of the [Companion App](https://companion.home-assistant.io/docs/notifications/notifications-basic/):
 
 ```http
-POST /api/services/notify/notify
+POST /api/services/notify/mobile_app_<device>
 {"title": "coachbox", "message": "<the reason>",
- "data": {"group": "coach", "tag": "coach", "push": {"interruption-level": "active"}}}
+ "data": {"group": "coach", "tag": "coachbox-<identity>",
+          "push": {"interruption-level": "active"}}}
 ```
 
 - `title`: `COACHBOX_HA_NOTIFY_TITLE`.
-- `group` « coach » groups coachbox's notifications; `tag` « coach » makes a new problem
-  replace the last one shown.
-- `push.interruption-level` « active »: with a sound. coachbox has no rule of its own for the
-  night: point `COACHBOX_HA_NOTIFY_SERVICE` at a notification intermediary for that.
+- `group` « coach »: coachbox's notifications together.
+- `tag`: the problem's identity, `coachbox-` and 16 hexadecimal characters drawn from its id
+  (never the id itself, which may be an e-mail's Message-ID). A new reason for the same problem
+  replaces its notification.
+- `push.interruption-level` « active »: every problem asks for the user's action.
+- `url` and `clickAction` (iOS, Android): only for the Garmin integration needing its owner,
+  its page in Home Assistant (`/config/integrations/integration/garmin_connect`).
+- No `actions`: coachbox would not receive their answer.
+
+coachbox applies no rule of its own: no quiet hours, no level by time of day. They are the
+phone's, or those of whatever device receives the notifications.
+
+When a problem notified is gone, coachbox clears its notification on each phone:
+
+```http
+POST /api/services/notify/mobile_app_<device>
+{"message": "clear_notification", "data": {"tag": "coachbox-<identity>"}}
+```
 
 The problems notified are kept in the state (`notified`): no duplicate, even after a restart. A
-new reason for the same problem is notified again. A notification that fails (Home Assistant
-unreachable) is tried again at the next pass. Without both settings, nothing is notified.
+call that fails (Home Assistant unreachable, one phone refused) is made again at the next pass;
+the other phones still receive it, and the tag keeps a repeat from showing twice. Without a
+phone, nothing is notified and the log says so once at startup.
 
 ## `GET /health`
 

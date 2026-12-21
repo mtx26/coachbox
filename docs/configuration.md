@@ -15,8 +15,8 @@ Reference of every setting, file and port.
 | `COACHBOX_COACH_DAYS` | `flexible` | How the coach's day of a training without a fixed time reaches Tempo ([Tempo](tempo.md#the-element)). `flexible`: a preference, Tempo places the training in its week, preferably that day. `fixed`: a constraint, Tempo places it that day and chooses only its time. A change is sent to Tempo at the next pass. |
 | `COACHBOX_TIMEZONE` | `Europe/Brussels` | Tempo's time zone: the day that is « today » and the day of an e-mail. |
 | `COACHBOX_STATE_FILE` | `/state/state.json` | The state file. |
-| `COACHBOX_HA_URL` | none | Home Assistant, e.g. `http://homeassistant:8123`. With the secret `coachbox_ha_notify_token`, the problems are notified ([Monitoring](monitoring.md#notifications)) and the sessions go to Garmin through its Garmin Connect integration ([Garmin](garmin.md)). |
-| `COACHBOX_HA_NOTIFY_SERVICE` | `notify.notify` | The Home Assistant `notify.*` service that notifies a problem, in the format of the Companion App ([Monitoring](monitoring.md#notifications)): a phone's `notify.mobile_app_<device>`, or a notification intermediary that applies the home's rules, such as quiet nights. |
+| `COACHBOX_HA_URL` | none | Home Assistant, e.g. `http://homeassistant:8123`. With the secret `coachbox_ha_notify_token`, the problems are notified to `COACHBOX_HA_NOTIFY_PHONES` ([Monitoring](monitoring.md#notifications)) and the sessions go to Garmin through its Garmin Connect integration ([Garmin](garmin.md)). |
+| `COACHBOX_HA_NOTIFY_PHONES` | none | The phones notified of each problem ([Monitoring](monitoring.md#notifications)): their Home Assistant services `notify.mobile_app_<device>` (Developer tools > Actions), separated by commas, e.g. `notify.mobile_app_phone_a,notify.mobile_app_phone_b`. None: nothing is notified. |
 | `COACHBOX_HA_NOTIFY_TITLE` | `coachbox` | The title of the notifications. |
 | `COACHBOX_HA_TIMEOUT` | `30` | Seconds Home Assistant may take to answer a notification, or the question whether the Garmin integration is loaded. |
 | `COACHBOX_GARMIN` | `true` | `false`: never send to Garmin, even when Home Assistant has the integration. |
@@ -35,7 +35,7 @@ breaks around the Claude API key, the MCP clients' tokens and the Home Assistant
 | `coachbox_anthropic_api_key` | yes | The Claude API key, Lia's: in the stack, the secret `lia_anthropic_api_key` mounted under this name. Billing and revocation are shared; the usage line (`purpose=coach_mail`) tells coachbox apart. |
 | `coachbox_lia_token` | no | Lia's token (Lia's secret `lia_coachbox_token`); set, coachbox serves Lia ([MCP server](mcp.md)). |
 | `coachbox_claude_token` | no | claude.ai's token, held by the household MCP gate; set, coachbox serves claude.ai through the gate. It must differ from `coachbox_lia_token`. |
-| `coachbox_ha_notify_token` | no | A long-lived access token of Home Assistant, to call the notification service and the Garmin integration's workout services. Its user needs no administrator rights. |
+| `coachbox_ha_notify_token` | no | A long-lived access token of Home Assistant, to call the phones' notification services and the Garmin integration's workout services. Its user needs no administrator rights. |
 
 coachbox keeps no Garmin secret: the Garmin account and its tokens are in Home Assistant
 ([Garmin](garmin.md#set-up)).
@@ -48,8 +48,9 @@ coachbox stops at startup, with an error that names the setting, when:
   example);
 - `coachbox_lia_token` and `coachbox_claude_token` are the same: each client must be revocable
   alone;
-- `COACHBOX_HA_NOTIFY_SERVICE` is not `notify.<service>`, `COACHBOX_COACH_DAYS` is neither
-  `flexible` nor `fixed`, or a timeout is not a positive number.
+- a phone of `COACHBOX_HA_NOTIFY_PHONES` is not `notify.mobile_app_<device>`,
+  `COACHBOX_COACH_DAYS` is neither `flexible` nor `fixed`, or a timeout is not a positive
+  number.
 
 ## Files
 

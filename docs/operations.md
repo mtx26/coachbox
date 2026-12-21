@@ -26,7 +26,8 @@ How-to guides for running coachbox.
    Garmin calendar and the watch.
 
 When coachbox notifies that the integration needs an action, repair it in Home Assistant
-(Settings > Devices & services > Garmin Connect): the next pass sends what waits.
+(Settings > Devices & services > Garmin Connect, which the notification opens): the next pass
+sends what waits, and the notification is cleared.
 
 ## Read everything again
 

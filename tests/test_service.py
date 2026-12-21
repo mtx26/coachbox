@@ -18,7 +18,7 @@ from fake_claude import FakeClaude, call, calls, error, message, report, saving
 from fake_ha import FakeHomeAssistant
 from mcp.server.mcpserver import MCPServer
 
-from coachbox import coach
+from coachbox import coach, notify
 from coachbox.claude import Claude
 from coachbox.coach import CoachDays
 from coachbox.garmin import SETUP, Sync
@@ -85,16 +85,38 @@ class Api:
         return httpx2.Response(200, json={"ok": True, "result": result})
 
 
+class Phones:
+    """The phones, through Home Assistant: the problems notified (``notified``, with their tag
+    and URL in ``sent``) and the tags cleared (``cleared``); ``down``: Home Assistant
+    unreachable."""
+
+    def __init__(self) -> None:
+        self.notified: list[str] = []
+        self.sent: list[tuple[str, str | None]] = []
+        self.cleared: list[str] = []
+        self.down = False
+
+    def __call__(self, message: str, tag: str, url: str | None) -> None:
+        if self.down:
+            raise httpx2.ConnectError("down")
+        self.notified.append(message)
+        self.sent.append((tag, url))
+
+    def clear(self, tag: str) -> None:
+        if self.down:
+            raise httpx2.ConnectError("down")
+        self.cleared.append(tag)
+
+
 class Box:
-    """One coachbox: its mailbox, Claude, Tempo and its state file."""
+    """One coachbox: its mailbox, Claude, Tempo, its state file and the phones notified."""
 
     def __init__(self, tmp_path: Path) -> None:
         self.mails: list[Mail] = []
         self.claude = FakeClaude()
         self.api = Api()
         self.path = tmp_path / "state.json"
-        self.notified: list[str] = []
-        self.ha_down = False
+        self.phones = Phones()
         self.failure: str | None = None
         self.ha = FakeHomeAssistant()
         self.garmin = Sync(self.ha.client(), timeout=180.0)
@@ -136,7 +158,7 @@ class Box:
 
             claude = Claude(self.claude.client, "claude-sonnet-5-5")
             self.failure = run_once(
-                self, claude, tools, tempo, self.path, TODAY, self.notify, self.garmin
+                self, claude, tools, tempo, self.path, TODAY, self.phones, self.garmin
             )
         return self.api.calls[before:]
 
@@ -149,11 +171,6 @@ class Box:
         """A session saved in conversation: its outcome."""
         told = Session.model_validate(fields)
         return self.say(lambda path, tempo: save(path, tempo, TODAY, told, ref))
-
-    def notify(self, message: str) -> None:
-        if self.ha_down:
-            raise httpx2.ConnectError("down")
-        self.notified.append(message)
 
     def ids(self) -> dict[str, str]:
         """The id of each session, by title."""
@@ -284,7 +301,7 @@ def test_a_session_without_a_clear_day_is_a_problem(box: Box) -> None:
         for n, title in ((1, "Côtes"), (2, "Cross"))
     }
     assert problems(box) == expected
-    assert box.notified == list(expected.values())
+    assert box.phones.notified == list(expected.values())
 
 
 def in_tempo(box: Box) -> set[str]:
@@ -389,24 +406,33 @@ def test_what_tempo_refused_in_a_pass_is_notified_once(box: Box) -> None:
     """Claude is not the user: unlike in a conversation, the user learns of a refusal by a
     notification, once for each reason."""
     box.api.refused["*"] = "fenêtre trop courte"
-    box.ha_down = True
+    box.phones.down = True
     box.receive("m1", calls(saving(session("Footing", "2026-11-24"))), report())
     box.run()
     assert "refusée" in results(box, 1)[0]["content"][0]["text"]  # Claude was told too
-    assert box.notified == []  # Home Assistant down: retried at the next pass
-    box.ha_down = False
+    assert box.phones.notified == []  # Home Assistant down: retried at the next pass
+    box.phones.down = False
     box.run()
     box.run()
     footing = box.ids()["Footing"]
-    assert box.notified == [problems(box)[footing]] and "fenêtre trop courte" in box.notified[0]
+    assert (
+        box.phones.notified == [problems(box)[footing]]
+        and "fenêtre trop courte" in box.phones.notified[0]
+    )
     box.api.refused["*"] = "élément verrouillé"
     box.receive("m2", calls(saving(session("Footing", "2026-11-25"), footing)), report())
     box.run()
-    assert len(box.notified) == 2 and "élément verrouillé" in box.notified[1]
+    assert len(box.phones.notified) == 2 and "élément verrouillé" in box.phones.notified[1]
+    assert [tag for tag, _ in box.phones.sent] == [notify.tag(footing)] * 2  # the 2nd replaces
     box.api.refused.clear()
+    box.phones.down = True
     box.receive("m3", calls(saving(session("Footing", "2026-11-26"), footing)), report())
     box.run()
-    assert problems(box) == {} and State.load(box.path).notified == {}
+    assert problems(box) == {} and list(State.load(box.path).notified) == [footing]
+    box.phones.down = False  # the problem is gone: its notification is cleared, once
+    box.run()
+    box.run()
+    assert box.phones.cleared == [notify.tag(footing)] and State.load(box.path).notified == {}
 
 
 def test_a_pass_says_what_kept_it_from_going_through(box: Box) -> None:
@@ -550,32 +576,70 @@ def test_a_refused_session_whose_day_is_past_is_no_longer_a_problem(box: Box) ->
     assert problems(box) == {}
 
 
-def test_a_problem_is_notified_in_the_format_of_the_companion_app() -> None:
-    """A ``notify.*`` service of Home Assistant, e.g. a notification intermediary: grouped and
-    tagged ``coach`` (a new problem replaces the last one shown), with a sound by day
-    (``active``)."""
+def test_a_problem_is_notified_to_each_phone_in_the_format_of_the_companion_app() -> None:
+    """Each phone's ``notify.mobile_app_*`` service: grouped ``coach``, tagged with the
+    problem's identity (a new reason replaces its notification, its end clears it), ``active``
+    (it asks for the user's action), with a Home Assistant page to open when it has one."""
     received: list[tuple[str, dict[str, Any]]] = []
 
     def ha(request: httpx2.Request) -> httpx2.Response:
         received.append((request.url.path, json.loads(request.content)))
         return httpx2.Response(200, json=[])
 
+    phones = ["notify.mobile_app_phone_a", "notify.mobile_app_phone_b"]
     with httpx2.Client(base_url="http://ha", transport=httpx2.MockTransport(ha)) as http:
-        Notifier(http, "notify.mobile_app_phone", "Entraînement")("Séance refusée")
-    assert received == [
-        (
-            "/api/services/notify/mobile_app_phone",
-            {
-                "title": "Entraînement",
-                "message": "Séance refusée",
-                "data": {
-                    "group": "coach",
-                    "tag": "coach",
-                    "push": {"interruption-level": "active"},
-                },
+        phone = Notifier(http, phones, "Entraînement")
+        phone("Séance refusée", "coachbox-1", None)
+        phone("Compte à reconnecter", "coachbox-2", "/config/integrations")
+        phone.clear("coachbox-1")
+    data = {"group": "coach", "push": {"interruption-level": "active"}}
+    sent = [
+        {
+            "title": "Entraînement",
+            "message": "Séance refusée",
+            "data": data | {"tag": "coachbox-1"},
+        },
+        {
+            "title": "Entraînement",
+            "message": "Compte à reconnecter",
+            # Opened when tapped: url on iOS, clickAction on Android.
+            "data": data
+            | {
+                "tag": "coachbox-2",
+                "url": "/config/integrations",
+                "clickAction": "/config/integrations",
             },
-        )
+        },
+        {"message": "clear_notification", "data": {"tag": "coachbox-1"}},
     ]
+    paths = ["/api/services/notify/mobile_app_phone_a", "/api/services/notify/mobile_app_phone_b"]
+    assert received == [(path, body) for body in sent for path in paths]
+
+
+def test_a_phone_that_fails_never_keeps_the_others_from_their_notification() -> None:
+    received: list[str] = []
+
+    def ha(request: httpx2.Request) -> httpx2.Response:
+        received.append(request.url.path)
+        return httpx2.Response(400 if request.url.path.endswith("_a") else 200, json=[])
+
+    phones = ["notify.mobile_app_phone_a", "notify.mobile_app_phone_b"]
+    with (
+        httpx2.Client(base_url="http://ha", transport=httpx2.MockTransport(ha)) as http,
+        pytest.raises(httpx2.HTTPStatusError),  # retried at the next pass
+    ):
+        Notifier(http, phones, "coachbox")("Séance refusée", "coachbox-1", None)
+    assert received == [
+        f"/api/services/notify/{name}" for name in ("mobile_app_phone_a", "mobile_app_phone_b")
+    ]
+
+
+def test_a_problem_s_tag_is_short_and_never_its_e_mail_s_id() -> None:
+    """At most 64 bytes on iOS (its collapse id); a Message-ID may be longer and names a
+    person."""
+    ref = "<CAJ" + "x" * 80 + "@mail.example.org>#2"
+    assert re.fullmatch(r"coachbox-[0-9a-f]{16}", notify.tag(ref))
+    assert notify.tag(ref) == notify.tag(ref) != notify.tag(ref.removesuffix("2") + "3")
 
 
 def test_garmin_unreachable_never_keeps_a_session_from_tempo(box: Box) -> None:
@@ -587,7 +651,7 @@ def test_garmin_unreachable_never_keeps_a_session_from_tempo(box: Box) -> None:
     assert box.failure is None  # /health keeps 200: Garmin has a field of its own
     status = box.garmin.status
     assert status is not None and status.error is not None and "Home Assistant" in status.error
-    assert box.notified == []  # it may be back at the next pass
+    assert box.phones.notified == []  # it may be back at the next pass
     box.ha.down = False
     assert box.run() == [] and len(box.claude.asked) == 2  # retried alone
     assert box.ha.calls == [("create", "Footing"), ("schedule", 101, "2026-11-25")]
@@ -605,10 +669,14 @@ def test_a_garmin_integration_needing_its_owner_is_notified_once(box: Box) -> No
     box.tell(session("Footing", "2026-11-25"))
     for _ in range(3):
         box.run()
-    assert box.notified == [SETUP] and box.failure is None
+    assert box.phones.notified == [SETUP] and box.failure is None
+    assert box.phones.sent == [
+        (notify.tag("garmin"), "/config/integrations/integration/garmin_connect")
+    ]
     box.ha.relogin = False
     box.run()
     assert problems(box) == {} and State.load(box.path).notified == {}
+    assert box.phones.cleared == [notify.tag("garmin")]
 
 
 def said(title: str, day: str | None, **fields: Any) -> Session:
@@ -711,7 +779,7 @@ def test_a_refusal_in_conversation_is_answered_and_never_notified(box: Box) -> N
         "(fenêtre plus courte que la durée)."
     )
     box.run()
-    assert box.notified == []  # already told in the conversation
+    assert box.phones.notified == []  # already told in the conversation
 
 
 def test_without_tempo_a_session_said_in_conversation_waits_for_the_next_pass(box: Box) -> None:
