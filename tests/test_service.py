@@ -720,6 +720,20 @@ def test_an_e_mail_changes_the_coach_s_sessions_only_from_the_week_it_was_sent(b
     assert state.sessions == {"m0#1": old} and list(state.sent) == ["m0#1"]
 
 
+def test_a_date_written_by_the_sender_never_reaches_before_the_mailbox_window(box: Box) -> None:
+    """The Date header is the sender's: an e-mail claiming 1/10 still changes nothing before the
+    Monday of the window the mailbox is read on (TODAY - LOOKBACK: 6/11, so Monday 2/11)."""
+    old = Session.model_validate(session("Côtes", "2026-10-20"))
+    State(
+        sessions={"m0#1": old},
+        sent={"m0#1": Sent(element=element("m0#1", "Côtes", "2026-10-20"), known=True)},
+    ).save(box.path)
+    box.receive("m1", calls(call("delete_session", id="m0#1")), report(), sent=date(2026, 10, 1))
+    assert box.run() == []
+    assert refusals(box, 1) == [EARLIER]
+    assert State.load(box.path).sessions == {"m0#1": old}
+
+
 MONDAY = date(2026, 11, 16)
 """The Monday of the week of an e-mail sent on ``TODAY``."""
 

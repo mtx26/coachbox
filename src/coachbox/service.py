@@ -320,9 +320,10 @@ def run_once(
         if mail.id in before.read:
             continue
         try:
-            report = claude.read(
-                Report, coach.INSTRUCTION, coach.prompt(mail), tools(coach.monday(mail.sent))
-            )
+            # The Date header is the sender's: never let it reach before the window the mailbox
+            # is read on (the server's own dates).
+            week = max(coach.monday(mail.sent), coach.monday(today - LOOKBACK))
+            report = claude.read(Report, coach.INSTRUCTION, coach.prompt(mail), tools(week))
         except ClaudeUnavailableError as exc:
             logger.warning("Claude: %s: the e-mail waits for the next pass", exc)
             state = _told_by_notification(before, path)
