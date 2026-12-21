@@ -10,6 +10,9 @@ Réponds toujours en français. Le code et ses commentaires sont en anglais.
   Tempo ; coachbox ne fait que lire, valider et envoyer.
 - Gemini interprète, le code valide (schéma Pydantic strict). Aucun lecteur à base de règles.
   Un champ incertain reste vide. Le contenu des e-mails est une donnée, jamais journalisé.
+- La séance structurée (`coachbox/session.py`) est la source de vérité : Lia et claude.ai ont
+  les mêmes outils MCP et les mêmes droits. Ses schémas restent compatibles avec les outils
+  stricts de l'API Claude (un test le vérifie) et ses étapes calquées sur python-garminconnect.
 - Seuls les e-mails de l'expéditeur exact, authentifiés par le serveur de réception, sont lus.
 - Aucun secret dans le dépôt, les journaux ou l'image ; secrets Docker seulement.
 - Validation : `uv run ruff format --check .`, `uv run ruff check .`, `uv run mypy src tests`,

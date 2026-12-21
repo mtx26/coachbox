@@ -1,0 +1,171 @@
+{
+ "read": [
+  "m1",
+  "m2",
+  "m3"
+ ],
+ "sessions": {
+  "m1#1": {
+   "kind": "training",
+   "title": "Footing",
+   "day": "2026-11-24",
+   "week": null,
+   "start_time": null,
+   "duration_minutes": 45,
+   "notes": "Footing 45'",
+   "replaces": null
+  },
+  "m1#2": {
+   "kind": "training",
+   "title": "Fractionné",
+   "day": "2026-11-26",
+   "week": null,
+   "start_time": "18:00:00",
+   "duration_minutes": 60,
+   "notes": "6 x 1000m r 2'",
+   "replaces": null
+  },
+  "m1#3": {
+   "kind": "training",
+   "title": "Sortie longue",
+   "day": "2026-11-29",
+   "week": null,
+   "start_time": null,
+   "duration_minutes": null,
+   "notes": "Sortie longue",
+   "replaces": null
+  },
+  "m2#1": {
+   "kind": "training",
+   "title": "Côtes",
+   "day": null,
+   "week": "2026-11-25",
+   "start_time": null,
+   "duration_minutes": null,
+   "notes": "",
+   "replaces": null
+  },
+  "m2#2": {
+   "kind": "race",
+   "title": "Cross",
+   "day": "2026-11-28",
+   "week": null,
+   "start_time": "14:00:00",
+   "duration_minutes": null,
+   "notes": "",
+   "replaces": null
+  },
+  "m3#1": {
+   "kind": "training",
+   "title": "Footing",
+   "day": "2026-11-17",
+   "week": null,
+   "start_time": "07:00:00",
+   "duration_minutes": 40,
+   "notes": "",
+   "replaces": null
+  }
+ },
+ "sent": {
+  "m3#1": {
+   "element": {
+    "source": "coach",
+    "external_id": "m3#1",
+    "kind": "training",
+    "title": "Footing",
+    "notes": "",
+    "duration_minutes": 40,
+    "scheduling": "flexible",
+    "window_start": "2026-11-16T00:00",
+    "window_end": "2026-11-23T00:00",
+    "after": [],
+    "suggested_day": "2026-11-17",
+    "suggested_time": "07:00"
+   },
+   "known": true
+  },
+  "m1#1": {
+   "element": {
+    "source": "coach",
+    "external_id": "m1#1",
+    "kind": "training",
+    "title": "Footing",
+    "notes": "Footing 45'",
+    "duration_minutes": 45,
+    "scheduling": "flexible",
+    "window_start": "2026-11-23T00:00",
+    "window_end": "2026-11-30T00:00",
+    "after": [],
+    "suggested_day": "2026-11-24"
+   },
+   "known": true
+  },
+  "m1#2": {
+   "element": {
+    "source": "coach",
+    "external_id": "m1#2",
+    "kind": "training",
+    "title": "Fractionné",
+    "notes": "6 x 1000m r 2'",
+    "duration_minutes": 60,
+    "scheduling": "flexible",
+    "window_start": "2026-11-23T00:00",
+    "window_end": "2026-11-30T00:00",
+    "after": [
+     "m1#1"
+    ],
+    "suggested_day": "2026-11-26",
+    "suggested_time": "18:00"
+   },
+   "known": true
+  },
+  "m2#2": {
+   "element": {
+    "source": "coach",
+    "external_id": "m2#2",
+    "kind": "race",
+    "title": "Cross",
+    "notes": "",
+    "scheduling": "fixed",
+    "window_start": "2026-11-28T00:00",
+    "window_end": "2026-11-29T00:00"
+   },
+   "known": true
+  },
+  "m1#3": {
+   "element": {
+    "source": "coach",
+    "external_id": "m1#3",
+    "kind": "training",
+    "title": "Sortie longue",
+    "notes": "Sortie longue",
+    "scheduling": "flexible",
+    "window_start": "2026-11-23T00:00",
+    "window_end": "2026-11-30T00:00",
+    "after": [
+     "m1#1",
+     "m1#2",
+     "m2#2"
+    ],
+    "suggested_day": "2026-11-29"
+   },
+   "known": true
+  },
+  "m2#1": {
+   "element": {
+    "source": "coach",
+    "external_id": "m2#1",
+    "kind": "training",
+    "title": "Côtes",
+    "notes": "",
+    "scheduling": "flexible",
+    "window_start": "2026-11-23T00:00",
+    "window_end": "2026-11-30T00:00",
+    "after": []
+   },
+   "known": true
+  }
+ },
+ "problems": {},
+ "notified": {}
+}

@@ -1,7 +1,7 @@
 """coachbox process: one pass every 30 minutes until SIGTERM (``python -m coachbox``), and the
 HTTP server on port 8000 (``coachbox.server``): ``/health``, and the MCP server for each client
-with its own token (Lia, claude.ai through the MCP gate). The problems are notified through
-Home Assistant when it is configured.
+with its own token (Lia, claude.ai through the MCP gate), whose changes run one at a time with
+the passes. The problems are notified through Home Assistant when it is configured.
 
 Configuration: environment variables ``COACHBOX_*`` and Docker secrets mounted in
 ``/run/secrets`` (file ``coachbox_<field>``), README « Configuration ».
@@ -10,8 +10,9 @@ Configuration: environment variables ``COACHBOX_*`` and Docker secrets mounted i
 import logging
 import signal
 import threading
+from collections.abc import Callable
 from contextlib import ExitStack
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Self
 from zoneinfo import ZoneInfo
@@ -25,7 +26,7 @@ from coachbox.gemini import Gemini, client
 from coachbox.mail import Mailbox
 from coachbox.notify import Notifier
 from coachbox.server import Health, app, build
-from coachbox.service import run_once
+from coachbox.service import Outcome, run_once
 from coachbox.tempo import Tempo
 
 logger = logging.getLogger("coachbox")
@@ -114,7 +115,7 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
     # Also with the server: uvicorn calls these handlers back when it stops on a signal.
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
-    lock = threading.Lock()  # one pass at a time: the loop's or Lia's (check_mail)
+    lock = threading.Lock()  # one pass or change at a time: the loop's, or a client's
     health = Health()
     headers = {"Authorization": f"Bearer {settings.tempo_token.get_secret_value()}"}
     with ExitStack() as stack:
@@ -147,6 +148,10 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
                 finally:
                     health.finished = datetime.now(UTC)
 
+        def write(work: Callable[[Tempo, date], Outcome]) -> Outcome:
+            with lock:
+                return work(Tempo(http), datetime.now(tz).date())
+
         def loop() -> None:
             while not stop.is_set():
                 try:
@@ -157,7 +162,7 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
 
         clients = {"lia": secret(settings.lia_token), "claude": secret(settings.claude_token)}
         tokens = {name: token for name, token in clients.items() if token}
-        server = app(build(settings.state_file, run_pass), tokens, health, INTERVAL)
+        server = app(build(settings.state_file, run_pass, write), tokens, health, INTERVAL)
         passes = threading.Thread(target=loop, name="passes")
         passes.start()
         try:  # uvicorn stops on SIGTERM, then the loop ends its pass

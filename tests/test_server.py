@@ -1,11 +1,12 @@
-"""The MCP server for Lia and claude.ai, in process (no network): the coach's sessions and a
-pass on request, each client with its own token."""
+"""The MCP server for Lia and claude.ai, in process (no network): the sessions, saved and deleted
+with the same tools for both, a pass on request, each client with its own token; schemas fit for
+strict tool use."""
 
 import json
 import socket
 import threading
 import time
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -19,13 +20,17 @@ from mcp.client.streamable_http import streamable_http_client
 from pydantic import ValidationError
 
 from coachbox.__main__ import Settings
-from coachbox.coach import Session
 from coachbox.server import Health, app, build
-from coachbox.service import Sent, State
+from coachbox.service import Outcome, Sent, State
+from coachbox.session import Session
+from coachbox.tempo import Tempo
 
 TOKEN = "T" * 32
 CLAUDE = "C" * 32
 TOKENS = {"lia": TOKEN, "claude": CLAUDE}
+
+
+TODAY = date(2026, 11, 20)
 
 
 def session(title: str, day: date | None, week: date | None = None) -> Session:
@@ -36,9 +41,30 @@ def session(title: str, day: date | None, week: date | None = None) -> Session:
         week=week,
         start_time=None,
         duration_minutes=60,
+        blocks=[],
         notes="",
-        replaces=None,
     )
+
+
+class Planning:
+    """Tempo's API, simulated: the calls received."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        name = request.url.path.removeprefix("/v1/operations/")
+        self.calls.append((name, json.loads(request.content)))
+        result = {"deleted": "a1"} if name == "delete_event" else {"outcome": "created"}
+        return httpx2.Response(200, json={"ok": True, "result": result})
+
+    def write(self, work: Callable[[Tempo, date], Outcome]) -> Outcome:
+        with httpx2.Client(base_url="http://tempo", transport=httpx2.MockTransport(self)) as http:
+            return work(Tempo(http), TODAY)
+
+
+def unused(work: Callable[[Tempo, date], Outcome]) -> Outcome:
+    raise AssertionError("no change expected")
 
 
 def saved(path: Path) -> State:
@@ -55,7 +81,7 @@ def saved(path: Path) -> State:
 
 
 async def call(path: Path, run_pass: Any, tool: str) -> Any:
-    async with Client(build(path, run_pass)) as client:
+    async with Client(build(path, run_pass, unused)) as client:
         return await client.call_tool(tool, {})
 
 
@@ -95,7 +121,7 @@ def test_check_mail_runs_a_pass_and_says_when_the_planning_changed(tmp_path: Pat
 
 
 def served(path: Path, tokens: Mapping[str, str] = TOKENS, health: Health | None = None) -> Any:
-    return app(build(path, lambda: None), tokens, health or Health(), timedelta(minutes=30))
+    return app(build(path, lambda: None, unused), tokens, health or Health(), timedelta(minutes=30))
 
 
 def ask(
@@ -183,8 +209,161 @@ def test_lia_and_claude_reach_the_server_over_http_with_their_tokens(tmp_path: P
             ):
                 return [tool.name for tool in (await client.list_tools()).tools]
 
-        for token in (TOKEN, CLAUDE):
-            assert sorted(anyio.run(listed, token)) == ["check_mail", "coach_sessions"]
+        for token in (TOKEN, CLAUDE):  # the same tools for both
+            assert sorted(anyio.run(listed, token)) == [
+                "check_mail",
+                "coach_sessions",
+                "delete_session",
+                "save_session",
+            ]
     finally:
         server.should_exit = True
         thread.join()
+
+
+FOOTING = {
+    "kind": "training",
+    "title": "Footing",
+    "day": "2026-11-24",
+    "week": None,
+    "start_time": "07:00",
+    "duration_minutes": None,
+    "blocks": [
+        {
+            "repeat": 1,
+            "steps": [
+                {
+                    "type": "interval",
+                    "seconds": 2700,
+                    "meters": None,
+                    "pace": None,
+                    "heart_rate": {"low": 130, "high": 145},
+                    "description": "",
+                }
+            ],
+        }
+    ],
+    "notes": "",
+}
+
+
+def test_a_session_is_saved_changed_and_deleted_directly(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    planning = Planning()
+
+    async def use() -> list[Any]:
+        async with Client(build(path, lambda: None, planning.write)) as client:
+            created = await client.call_tool("save_session", {"session": FOOTING})
+            ref = created.structured_content["id"]
+            changed = await client.call_tool(
+                "save_session", {"session": FOOTING | {"start_time": None}, "id": ref}
+            )
+            listed = await client.call_tool("coach_sessions", {})
+            deleted = await client.call_tool("delete_session", {"id": ref})
+            unknown = await client.call_tool("delete_session", {"id": ref})
+            return [created, changed, listed, deleted, unknown]
+
+    created, changed, listed, deleted, unknown = anyio.run(use)
+    ref = created.structured_content["id"]
+    assert created.structured_content == {
+        "id": ref,
+        "tempo": "created",
+        "sent": planning.calls[0][1],
+        "problem": None,
+    }
+    assert planning.calls[0][1] == {
+        "source": "coach",
+        "external_id": ref,
+        "kind": "training",
+        "title": "Footing",
+        "notes": "Effort 45 min à 130-145 bpm",
+        "scheduling": "fixed",
+        "start": "2026-11-24T07:00",
+        "duration_minutes": 45,  # from its steps
+    }
+    assert created.meta["lia/changed"] is True
+    assert changed.structured_content["sent"]["scheduling"] == "flexible"  # same id, updated
+    assert [s["id"] for s in listed.structured_content["sessions"]] == [ref]
+    assert listed.structured_content["sessions"][0]["blocks"] == FOOTING["blocks"]
+    assert deleted.structured_content["tempo"] == "deleted"
+    assert [name for name, _ in planning.calls] == ["create_event", "create_event", "delete_event"]
+    assert unknown.is_error and "inconnue" in unknown.content[0].text
+
+
+def test_a_session_outside_the_schema_is_refused(tmp_path: Path) -> None:
+    async def use() -> Any:
+        async with Client(build(tmp_path / "state.json", lambda: None, unused)) as client:
+            wrong = FOOTING | {"day": None}  # nor week
+            return await client.call_tool("save_session", {"session": wrong})
+
+    assert anyio.run(use).is_error
+
+
+ALLOWED_FORMATS = {"date-time", "time", "date", "duration", "email", "hostname", "uri"}
+ALLOWED_FORMATS |= {"ipv4", "ipv6", "uuid"}
+UNSUPPORTED = {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"}
+UNSUPPORTED |= {"minLength", "maxLength", "maxItems", "uniqueItems", "oneOf", "not"}
+
+
+def strict_rules(schema: dict[str, Any]) -> tuple[list[str], int, int]:
+    """What a strict tool schema of the Claude API refuses, then its optional parameters and its
+    parameters with a union (platform.claude.com, structured outputs, schema rules)."""
+    broken: list[str] = []
+    optional = unions = 0
+    refs: dict[str, set[str]] = {}
+
+    def walk(node: Any, where: str, owner: str) -> None:
+        nonlocal optional, unions
+        if isinstance(node, list):
+            for item in node:
+                walk(item, where, owner)
+            return
+        if not isinstance(node, dict):
+            return
+        if node.get("type") == "object" or "properties" in node:
+            if node.get("additionalProperties") is not False:
+                broken.append(f"{where}: additionalProperties")
+            properties = node.get("properties", {})
+            optional += len(set(properties) - set(node.get("required", [])))
+            unions += sum(
+                "anyOf" in p or isinstance(p.get("type"), list) for p in properties.values()
+            )
+        broken.extend(f"{where}: {key}" for key in UNSUPPORTED & set(node))
+        if "format" in node and node["format"] not in ALLOWED_FORMATS:
+            broken.append(f"{where}: format {node['format']}")
+        if node.get("minItems", 0) > 1:
+            broken.append(f"{where}: minItems")
+        if "anyOf" in node and {"type", "properties"} & set(node):
+            broken.append(f"{where}: anyOf beside type")
+        if "$ref" in node:
+            refs.setdefault(owner, set()).add(node["$ref"].removeprefix("#/$defs/"))
+        for key, value in node.items():
+            if key == "$defs":
+                for name, definition in value.items():
+                    walk(definition, f"{where}/{name}", name)
+            elif key != "$ref":
+                walk(value, f"{where}/{key}", owner)
+
+    walk(schema, "", "")
+
+    def recursive(name: str, seen: frozenset[str]) -> bool:
+        return name in seen or any(recursive(r, seen | {name}) for r in refs.get(name, ()))
+
+    broken += [f"recursive: {name}" for name in refs if name and recursive(name, frozenset())]
+    return broken, optional, unions
+
+
+def test_the_tools_fit_strict_tool_use_of_the_claude_api(tmp_path: Path) -> None:
+    """The e-mail pass will give these tools to Claude with ``strict: true`` (#6): every tool
+    together stays within the limits of one request (24 optional, 16 unions)."""
+
+    async def schemas() -> dict[str, dict[str, Any]]:
+        async with Client(build(tmp_path / "state.json", lambda: None, unused)) as client:
+            return {t.name: t.input_schema for t in (await client.list_tools()).tools}
+
+    found = anyio.run(schemas)
+    assert sorted(found) == ["check_mail", "coach_sessions", "delete_session", "save_session"]
+    checked = [strict_rules(schema) for schema in found.values()]
+    assert [problem for broken, _, _ in checked for problem in broken] == []
+    assert sum(optional for _, optional, _ in checked) <= 24
+    assert sum(unions for _, _, unions in checked) <= 16

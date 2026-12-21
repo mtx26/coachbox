@@ -1,11 +1,12 @@
-"""One pass: the new e-mails read by Gemini, then Tempo brought up to date.
+"""One pass: the new e-mails read by Gemini, then Tempo brought up to date; and a session saved
+or deleted in conversation (MCP tools), sent to Tempo at once.
 
 The state (a JSON file in the service's volume) keeps:
 - ``read``: the e-mails Gemini has read (a valid answer); the others are read again at the next
   pass, in arrival order (a correction is never read before what it corrects);
-- ``sessions``: the coach's sessions as his e-mails now describe them, by external id
-  (``<Message-ID>#<number in the e-mail>``; a correction keeps the id, a cancellation removes
-  it);
+- ``sessions``: the structured sessions (``coachbox.session``), by external id: those the
+  coach's e-mails now describe (``<Message-ID>#<number in the e-mail>``; a correction keeps the
+  id, a cancellation removes it) and those saved in conversation (a generated id);
 - ``sent``: per external id, the last element sent to Tempo and whether Tempo has it;
 - ``problems``: what the coach sent that did not reach the planning, in French for the user
   (each one notified once, ``notified``): an e-mail Gemini could not read (until it is read),
@@ -21,17 +22,19 @@ starts before the end of the sessions of its week on earlier days that Tempo has
 """
 
 import logging
+import uuid
 from collections.abc import Callable
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 
 from coachbox import coach
-from coachbox.coach import Reading, Session
+from coachbox.coach import Reading
 from coachbox.gemini import Gemini, GeminiUnavailableError
 from coachbox.mail import Mail
+from coachbox.session import Session
 from coachbox.tempo import RefusedError, Tempo, TempoUnavailableError
 
 logger = logging.getLogger(__name__)
@@ -53,6 +56,19 @@ class State(BaseModel):
     """By e-mail (``<Message-ID>``) or session (external id): why it is not in the planning."""
     notified: dict[str, str] = {}
     """The problems already notified, with the reason notified (a new reason is notified)."""
+
+    @field_validator("sessions", mode="before")
+    @classmethod
+    def _from_0_5(cls, sessions: Any) -> Any:
+        """coachbox 0.5 kept Gemini's sessions: no ``blocks``, a ``replaces`` always null."""
+        if not isinstance(sessions, dict):
+            return sessions
+        return {
+            ref: {"blocks": []} | {k: v for k, v in s.items() if k != "replaces"}
+            if isinstance(s, dict)
+            else s
+            for ref, s in sessions.items()
+        }
 
     @classmethod
     def load(cls, path: Path) -> "State":
@@ -79,6 +95,13 @@ def _session(session: Session) -> str:
     return f"Séance du coach « {session.title} » ({week}{when:%d/%m})"
 
 
+def past(session: Session, today: date) -> bool:
+    """Its day is past; without its day, its week."""
+    if session.day is not None:
+        return session.day < today
+    return session.week is None or coach.monday(session.week) + timedelta(days=7) <= today
+
+
 def read(state: State, mail: Mail, gemini: Gemini) -> None:
     """Apply the coach's ``mail`` to ``state.sessions`` (raises ``GeminiUnavailableError``
     without changing anything)."""
@@ -100,8 +123,8 @@ def read(state: State, mail: Mail, gemini: Gemini) -> None:
                 "envoyée au planning."
             )
             continue
-        state.sessions[session.replaces or f"{mail.id}#{number}"] = session.model_copy(
-            update={"replaces": None}
+        state.sessions[session.replaces or f"{mail.id}#{number}"] = Session.model_validate(
+            session.model_dump(exclude={"replaces"}) | {"blocks": []}
         )
     state.read.append(mail.id)
     state.problems.pop(mail.id, None)
@@ -113,16 +136,20 @@ def read(state: State, mail: Mail, gemini: Gemini) -> None:
     )
 
 
-def deliver(state: State, tempo: Tempo, today: date, save: Callable[[], None]) -> None:
+def deliver(state: State, tempo: Tempo, today: date, save: Callable[[], None]) -> dict[str, str]:
     """Bring Tempo up to date with ``state.sessions``, saving after each answer of Tempo
-    (``TempoUnavailableError``: the rest waits)."""
+    (``TempoUnavailableError``: the rest waits). Returns Tempo's answer for each session sent:
+    ``created``, ``updated``, ``unchanged``, ``proposed``, ``deleted``, ``kept``, ``absent`` or
+    ``refused``."""
+    answers: dict[str, str] = {}
     for ref in [ref for ref in state.sent if ref not in state.sessions]:
         state.problems.pop(ref, None)
         if state.sent[ref].known:
             try:
-                tempo.delete(ref)
-                logger.info("coach session removed from Tempo: %s", ref)
+                answers[ref] = tempo.delete(ref)
+                logger.info("coach session removed from Tempo: %s (%s)", ref, answers[ref])
             except RefusedError as exc:
+                answers[ref] = "refused"
                 logger.warning("Tempo refused to remove %s: %s", ref, exc)
                 title = state.sent[ref].element.get("title")
                 state.problems[ref] = (
@@ -134,10 +161,7 @@ def deliver(state: State, tempo: Tempo, today: date, save: Callable[[], None]) -
     weekly = [(s.week, ref) for ref, s in state.sessions.items() if s.day is None and s.week]
     for day, ref in dated + weekly:
         session = state.sessions[ref]
-        past = (
-            coach.monday(day) + timedelta(days=7) <= today if session.day is None else day < today
-        )
-        if past:  # not sent, by design: no longer a problem either
+        if past(session, today):  # not sent, by design: no longer a problem either
             if state.problems.pop(ref, None) is not None:
                 save()
             continue
@@ -157,10 +181,12 @@ def deliver(state: State, tempo: Tempo, today: date, save: Callable[[], None]) -
         if previous is not None and previous.element == element:
             continue
         try:
-            logger.info("coach session %s: %s", ref, tempo.create(element))
+            answers[ref] = tempo.create(element)
+            logger.info("coach session %s: %s", ref, answers[ref])
             known = True
             state.problems.pop(ref, None)
         except RefusedError as exc:
+            answers[ref] = "refused"
             logger.warning("Tempo refused %s: %s", ref, exc)
             known = previous is not None and previous.known
             state.problems[ref] = (
@@ -171,6 +197,75 @@ def deliver(state: State, tempo: Tempo, today: date, save: Callable[[], None]) -
             )
         state.sent[ref] = Sent(element=element, known=known)
         save()
+    return answers
+
+
+class ChangeError(ValueError):
+    """A change asked in conversation that cannot be made, with its reason in French."""
+
+
+class Outcome(BaseModel):
+    """What a change made in conversation did, for the MCP tools."""
+
+    id: str
+    tempo: str | None
+    """Tempo's answer now (``deliver``); None: nothing sent now (unchanged, past, Tempo
+    unreachable)."""
+    sent: dict[str, Any] | None
+    """The element Tempo was last sent for this session, if any."""
+    problem: str | None
+    """Why the session is not (or not as saved) in the planning, in French."""
+    changed: bool = Field(exclude=True)
+    """Whether what Tempo has changed (the tools' ``_meta`` ``lia/changed``)."""
+
+
+def save(
+    path: Path, tempo: Tempo, today: date, session: Session, ref: str | None = None
+) -> Outcome:
+    """Save ``session`` (new, or replacing the session ``ref`` whole) and send it to Tempo at
+    once, without preview (owner's decision of 21/12, #5). Raises ``ChangeError`` for an
+    unknown id or a session whose day (or week) is past: it would never reach the planning."""
+    state = State.load(path)
+    if ref is not None and ref not in state.sessions:
+        raise ChangeError(f"Séance inconnue : {ref}.")
+    if past(session, today):
+        raise ChangeError("Le jour de cette séance est passé : elle n'irait pas au planning.")
+    ref = ref or uuid.uuid4().hex[:12]
+    state.sessions[ref] = session
+    return _deliver_now(state, path, tempo, today, ref)
+
+
+def delete(path: Path, tempo: Tempo, today: date, ref: str) -> Outcome:
+    """Delete the session ``ref`` and remove it from Tempo at once (``ChangeError``: unknown)."""
+    state = State.load(path)
+    if state.sessions.pop(ref, None) is None:
+        raise ChangeError(f"Séance inconnue : {ref}.")
+    return _deliver_now(state, path, tempo, today, ref)
+
+
+def _deliver_now(state: State, path: Path, tempo: Tempo, today: date, ref: str) -> Outcome:
+    """Save ``state``, then bring Tempo up to date. A problem of ``ref`` is answered in the
+    conversation: marked notified, never sent to Home Assistant as well."""
+    before = dict(state.sent)
+    state.save(path)
+    answers: dict[str, str] = {}
+    unreachable = None
+    try:
+        answers = deliver(state, tempo, today, lambda: state.save(path))
+    except TempoUnavailableError as exc:
+        logger.warning("%s: the rest waits for the next pass", exc)
+        unreachable = f"Le planning est injoignable ({exc}) : la séance part à la prochaine passe."
+    if ref in state.problems:
+        state.notified[ref] = state.problems[ref]
+    state.save(path)
+    sent = state.sent.get(ref)
+    return Outcome(
+        id=ref,
+        tempo=answers.get(ref),
+        sent=None if sent is None else sent.element,
+        problem=state.problems.get(ref) or unreachable,
+        changed=state.sent != before,
+    )
 
 
 def notify_problems(state: State, notify: Callable[[str], None]) -> None:
