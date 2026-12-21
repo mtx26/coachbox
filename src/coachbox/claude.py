@@ -11,7 +11,7 @@ e-mail, the answer or the tools' arguments)."""
 import logging
 import time
 from collections.abc import Callable
-from typing import Final
+from typing import Literal
 
 import anyio
 from anthropic import (
@@ -31,18 +31,13 @@ from mcp import Client
 from mcp.server.mcpserver import MCPServer
 from pydantic import BaseModel, ValidationError
 
+from coachbox.french import more_than
+
 logger = logging.getLogger(__name__)
 
 PURPOSE = "coach_mail"
-MAX_TOKENS = 16_000
-"""Room for the reasoning and the answer (both count)."""
-EFFORT: Final = "medium"
+Effort = Literal["low", "medium", "high", "xhigh", "max"]
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
-READ_SECONDS = 300.0
-"""At most for one e-mail, its tool calls included: the pass holds the lock of the changes."""
-TURNS = 20
-"""Model calls at most for one e-mail: each is billed, and an e-mail that fails is read again
-at each pass."""
 
 
 class ClaudeUnavailableError(Exception):
@@ -68,10 +63,23 @@ def log_usage(purpose: str, response: BetaMessage, started: float) -> None:
 
 
 class Claude:
-    def __init__(self, connect: Callable[[], AsyncAnthropic], model: str) -> None:
+    def __init__(
+        self,
+        connect: Callable[[], AsyncAnthropic],
+        model: str,
+        *,
+        effort: Effort = "medium",
+        max_tokens: int = 16_000,
+        turns: int = 20,
+        read_seconds: float = 300.0,
+    ) -> None:
         """``connect``: a new client of the Claude API (one per e-mail: each runs in its own
-        event loop)."""
-        self._connect, self._model = connect, model
+        event loop). ``max_tokens``: room for the reasoning and the answer (both count).
+        ``turns``: model calls at most for one e-mail: each is billed, and an e-mail that fails
+        is read again at each pass. ``read_seconds``: at most for one e-mail, its tool calls
+        included: the pass holds the lock of the changes."""
+        self._connect, self._model, self._effort = connect, model, effort
+        self._max_tokens, self._turns, self._read_seconds = max_tokens, turns, read_seconds
 
     def read[T: BaseModel](
         self, schema: type[T], instruction: str, text: str, tools: MCPServer
@@ -85,10 +93,10 @@ class Claude:
         self, schema: type[T], instruction: str, text: str, tools: MCPServer
     ) -> T:
         try:
-            with anyio.fail_after(READ_SECONDS):
+            with anyio.fail_after(self._read_seconds):
                 last = await self._run(schema, instruction, text, tools)
         except Exception as exc:
-            if (reason := _reason(exc)) is None:
+            if (reason := _reason(exc, self._read_seconds)) is None:
                 raise
             raise ClaudeUnavailableError(reason) from exc
         if last.stop_reason == "refusal":  # after the fallback model, if any, declined too
@@ -108,13 +116,13 @@ class Claude:
             listed = await mcp.list_tools()
             runner = client.beta.messages.tool_runner(
                 model=self._model,
-                max_tokens=MAX_TOKENS,
+                max_tokens=self._max_tokens,
                 # Its last turn then ends on tool calls: « réponse coupée ».
-                max_iterations=TURNS,
+                max_iterations=self._turns,
                 system=instruction,
                 tools=[async_mcp_tool(tool, mcp.session, strict=True) for tool in listed.tools],
                 messages=[{"role": "user", "content": text}],
-                output_config={"effort": EFFORT},
+                output_config={"effort": self._effort},
                 output_format=schema,
                 # Each call of an e-mail reads the one before from the cache.
                 cache_control={"type": "ephemeral"},
@@ -132,7 +140,7 @@ class Claude:
             return await runner.until_done()
 
 
-def _reason(exc: BaseException) -> str | None:
+def _reason(exc: BaseException, read_seconds: float) -> str | None:
     """Why the API gave no answer, in French; None: not a failure of the API (raised as is)."""
     while isinstance(exc, BaseExceptionGroup) and len(exc.exceptions) == 1:
         exc = exc.exceptions[0]  # the in-process MCP client's task groups wrap what they run
@@ -149,8 +157,8 @@ def _reason(exc: BaseException) -> str | None:
             return f"erreur de l'API Claude {exc.status_code}"
         case APIConnectionError():  # its own timeouts included
             return "API Claude injoignable"
-        case TimeoutError():  # READ_SECONDS
-            return "lecture de plus de 5 minutes"
+        case TimeoutError():  # read_seconds
+            return f"lecture de {more_than(read_seconds)}"
         case ValidationError():  # a text outside the schema, parsed by the SDK
             return "réponse hors du schéma"
     return None

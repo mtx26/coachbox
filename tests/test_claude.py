@@ -133,13 +133,12 @@ def test_without_a_usable_answer_claude_is_unavailable(
         claude.read(Report, "Lis.", "E-mail", tools(tmp_path))
 
 
-def test_an_e_mail_read_for_too_long_is_given_up(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_an_e_mail_read_for_too_long_is_given_up(tmp_path: Path) -> None:
     # The pass holds the lock of the changes while Claude reads: one e-mail never holds it long.
-    monkeypatch.setattr("coachbox.claude.READ_SECONDS", 0)
-    claude, api = reader(tmp_path, report())
-    with pytest.raises(ClaudeUnavailableError, match=r"^lecture de plus de 5 minutes$"):
+    api = FakeClaude()
+    api.answers += [report()]
+    claude = Claude(api.client, MODEL, read_seconds=0)  # the words: tests/test_french.py
+    with pytest.raises(ClaudeUnavailableError, match=r"^lecture de plus de "):
         claude.read(Report, "Lis.", "E-mail", tools(tmp_path))
     assert api.asked == []
 
@@ -151,6 +150,17 @@ def test_claude_is_asked_at_most_20_times_per_e_mail(tmp_path: Path) -> None:
     with pytest.raises(ClaudeUnavailableError, match=r"^réponse coupée$"):
         claude.read(Report, "Lis.", "E-mail", tools(tmp_path))
     assert len(api.asked) == 20
+
+
+def test_the_claude_settings_reach_the_api(tmp_path: Path) -> None:
+    api = FakeClaude()
+    api.answers += [calls(call("coach_sessions")), calls(call("coach_sessions")), report()]
+    claude = Claude(api.client, MODEL, effort="high", max_tokens=8000, turns=2)
+    with pytest.raises(ClaudeUnavailableError, match=r"^réponse coupée$"):
+        claude.read(Report, "Lis.", "E-mail", tools(tmp_path))
+    assert len(api.asked) == 2
+    assert api.asked[0]["output_config"]["effort"] == "high"
+    assert api.asked[0]["max_tokens"] == 8000
 
 
 def test_one_usage_line_per_call_without_the_e_mail(

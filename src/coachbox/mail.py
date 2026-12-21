@@ -1,9 +1,10 @@
-"""The coach's e-mails, read from ONE authorised sender (never the whole mailbox).
+"""The coach's e-mails, read only from the authorised senders (never the whole mailbox).
 
 - The mailbox is opened read-only (``EXAMINE``) and searched server-side with
-  ``FROM <sender> SINCE <date> SMALLER <1 MB>``: other messages are never downloaded.
-- A message is kept only when its ``From`` is exactly the sender AND the user's own receiving
-  server authenticated it (``authenticated``: its DMARC, or aligned DKIM, verdict).
+  ``FROM <sender> SINCE <date> SMALLER <max_bytes>`` (several senders: ``OR FROM ... FROM
+  ...``): other messages are never downloaded.
+- A message is kept only when its ``From`` is exactly one of the senders AND the user's own
+  receiving server authenticated it (``authenticated``: its DMARC, or aligned DKIM, verdict).
 - ``.docx`` attachments are read as text (python-docx), tables row by row, empty cells kept so
   that a column stays a day. Message contents are never logged.
 - With a ``cutoff`` (``COACHBOX_SINCE``), a message whose ``Date`` header is earlier is dropped
@@ -29,7 +30,6 @@ from docx import Document
 from docx.table import Table
 
 logger = logging.getLogger(__name__)
-MAX_MESSAGE_BYTES = 1_000_000
 DOCX_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
@@ -102,19 +102,20 @@ def _attachments(message: EmailMessage) -> list[str]:
 
 def read(
     raw: bytes,
-    sender: str,
+    senders: list[str],
     trusted_authserv_id: str,
     today: date,
     tz: tzinfo,
     cutoff: datetime | None = None,
 ) -> Mail | None:
-    """The e-mail ``raw`` if it comes exactly from ``sender``, the receiving server
+    """The e-mail ``raw`` if it comes exactly from one of ``senders``, the receiving server
     authenticated it and its ``Date`` header is not before ``cutoff``, else None. Its day is
     that of its ``Date`` header in ``tz`` (Tempo's timezone); without one, ``today``."""
     message = BytesParser(policy=default_policy).parsebytes(raw)
     if not isinstance(message, EmailMessage):
         return None
-    if parseaddr(str(message.get("From", "")))[1].casefold() != sender.casefold():
+    sender = parseaddr(str(message.get("From", "")))[1]
+    if sender.casefold() not in {s.casefold() for s in senders}:
         return None  # the server search is not trusted alone
     dated = getattr(message.get("Date"), "datetime", None)
     sent = None if dated is None else dated.astimezone(tz)
@@ -142,38 +143,46 @@ class Mailbox:
         host: str,
         user: str,
         password: str,
-        sender: str,
+        senders: list[str],
         trusted_authserv_id: str,
         tz: tzinfo,
         *,
         mailbox: str = "INBOX",
         port: int = 993,
         cutoff: datetime | None = None,
+        timeout: float = 60.0,
+        max_bytes: int = 1_000_000,
     ) -> None:
-        if "@" not in sender or any(c in sender for c in '"\\\r\n '):
-            raise ValueError("the sender must be one plain e-mail address")
+        if not senders or any(
+            "@" not in sender or any(c in sender for c in '"\\\r\n ') for sender in senders
+        ):
+            raise ValueError("each sender must be one plain e-mail address")
         self._host, self._port, self._user, self._password = host, port, user, password
-        self._sender, self._authserv, self._mailbox = sender, trusted_authserv_id, mailbox
-        self._tz, self._cutoff = tz, cutoff
+        self._senders, self._authserv, self._mailbox = senders, trusted_authserv_id, mailbox
+        self._tz, self._cutoff, self._timeout, self._max_bytes = tz, cutoff, timeout, max_bytes
 
     def fetch(self, since: date, today: date) -> list[Mail]:
-        """The sender's authenticated e-mails received since ``since`` (a day), none sent
+        """The senders' authenticated e-mails received since ``since`` (a day), none sent
         before the cutoff, oldest first."""
         mails: list[Mail] = []
         context = ssl.create_default_context()
-        with imaplib.IMAP4_SSL(self._host, self._port, ssl_context=context, timeout=60) as imap:
+        with imaplib.IMAP4_SSL(
+            self._host, self._port, ssl_context=context, timeout=self._timeout
+        ) as imap:
             imap.login(self._user, self._password)
             status, _ = imap.select(self._mailbox, readonly=True)
             if status != "OK":
                 raise RuntimeError("cannot open the configured mailbox")
+            senders = ["FROM", f'"{self._senders[0]}"']
+            for sender in self._senders[1:]:  # IMAP's OR takes two keys: nested, in prefix
+                senders = ["OR", *senders, "FROM", f'"{sender}"']
             status, data = imap.uid(
                 "SEARCH",
-                "FROM",
-                f'"{self._sender}"',
+                *senders,
                 "SINCE",
                 f"{since.day:02d}-{_MONTHS[since.month - 1]}-{since.year}",
                 "SMALLER",
-                str(MAX_MESSAGE_BYTES + 1),
+                str(self._max_bytes + 1),
             )
             if status != "OK":
                 raise RuntimeError("IMAP search failed")
@@ -181,6 +190,6 @@ class Mailbox:
                 status, parts = imap.uid("FETCH", uid.decode(), "(BODY.PEEK[])")
                 raw = next((p[1] for p in parts if isinstance(p, tuple)), None)
                 if status == "OK" and isinstance(raw, bytes):
-                    mail = read(raw, self._sender, self._authserv, today, self._tz, self._cutoff)
+                    mail = read(raw, self._senders, self._authserv, today, self._tz, self._cutoff)
                     mails += [] if mail is None else [mail]
         return mails

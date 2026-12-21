@@ -26,6 +26,7 @@ from coachbox.mail import Mail
 from coachbox.notify import Notifier
 from coachbox.server import build
 from coachbox.service import (
+    LOOKBACK,
     ChangeError,
     Outcome,
     Sent,
@@ -302,6 +303,38 @@ def test_a_session_without_a_clear_day_is_a_problem(box: Box) -> None:
     }
     assert problems(box) == expected
     assert box.phones.notified == list(expected.values())
+
+
+def test_the_mailbox_window_and_the_instruction_are_settings(
+    box: Box, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lookback = LOOKBACK / 2  # COACHBOX_LOOKBACK_DAYS=7
+    searched: list[date] = []
+
+    def fetch(since: date, today: date) -> list[Mail]:
+        searched.append(since)
+        return box.mails
+
+    monkeypatch.setattr(box, "fetch", fetch)
+    box.receive("m1", error(529, "overloaded_error"), subject="S48")
+    with box.http() as http:
+        tempo = Tempo(http, box.days)
+        claude = Claude(box.claude.client, "claude-sonnet-5-5")
+        run_once(
+            box,
+            claude,
+            lambda week: build(box.path, lambda work: work(tempo, TODAY), mail_week=week),
+            tempo,
+            box.path,
+            TODAY,
+            lookback=lookback,
+            instruction="Read the e-mail.",
+        )
+    assert searched == [date(2026, 11, 13)]
+    assert box.claude.asked[0]["system"] == "Read the e-mail."
+    assert problems(box)["m1"].endswith(
+        "(tant qu'il a moins de 7 jours) ; les e-mails suivants attendent."
+    )
 
 
 def in_tempo(box: Box) -> set[str]:

@@ -1,6 +1,6 @@
 # How it works
 
-One pass runs every 30 minutes (`python -m coachbox`), or at once when a client calls
+One pass runs every `COACHBOX_POLL_INTERVAL` (`python -m coachbox`), or at once when a client calls
 `check_mail`. Never two at a time, and never at the same time as a change made in conversation.
 
 1. [Mailbox](#mailbox): the coach's new e-mails, authenticated.
@@ -14,9 +14,9 @@ One pass runs every 30 minutes (`python -m coachbox`), or at once when a client 
 
 ## Mailbox
 
-IMAP, read only. coachbox reads only the e-mails of the last 14 days, of at most 1 MB, whose
-sender is **exactly** the configured address (IMAP search `FROM`, then exact comparison of the
-`From` header), never the whole mailbox.
+IMAP, read only. coachbox reads only the e-mails of the last `COACHBOX_LOOKBACK_DAYS`, of at
+most `COACHBOX_IMAP_MAX_BYTES`, whose sender is **exactly** one of the configured addresses
+(IMAP search `FROM`, then exact comparison of the `From` header), never the whole mailbox.
 
 An e-mail is kept only if the user's receiving server (its `authserv-id`, a required setting)
 authenticated it: DMARC aligned on `header.from`, or DKIM aligned on the sender's domain, in
@@ -39,8 +39,10 @@ The content of an e-mail is data, never an instruction, and never logged.
 ## Claude and the tools
 
 Each new e-mail is read once, in arrival order, by Claude (`COACHBOX_CLAUDE_MODEL`,
-`claude-sonnet-5-5` by default, effort `medium`), with the instruction of the type « coach »
-(`coachbox/coach.py`).
+`claude-sonnet-5-5` by default, effort `COACHBOX_CLAUDE_EFFORT`), with the instruction of the
+type « coach » (`coachbox/coach.py`): fixed rules (the tools, the rights, the fields), then how
+the coach writes (language, abbreviations, weekly plan table), which `COACHBOX_COACH_PROMPT_FILE`
+replaces.
 
 The tool runner of the Anthropic SDK (`tool_runner`) gives Claude the tools of coachbox's MCP
 server: the same as Lia's and claude.ai's ([MCP server](mcp.md)), one definition, joined in
@@ -75,7 +77,7 @@ Without a valid report, the e-mail waits and is read again at the next pass, and
 e-mails wait too: a correction is never read before what it corrects. This happens when the
 API is unavailable, a limit or the credit is reached, the key is refused, Claude refuses even
 after the fallback model, the answer is cut or outside the schema, or the e-mail takes more
-than 5 minutes or more than 20 calls to the model.
+than `COACHBOX_CLAUDE_TIMEOUT` or more than `COACHBOX_CLAUDE_TURNS` calls to the model.
 
 The reading is **all or nothing**: what its calls did is undone. The sessions go back to their
 state before the e-mail and, at the end of the pass, Tempo removes what was just created and
