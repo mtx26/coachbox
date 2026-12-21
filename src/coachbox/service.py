@@ -318,11 +318,11 @@ def run_once(
 ) -> str | None:
     """Read the new e-mails with Claude, whose tools write the state and Tempo (stopping at the
     first e-mail it could not read), bring Tempo up to date with what waits, then Garmin with
-    ``to_garmin`` (if given; its outcome is its own ``status``), then notify the new problems
-    with ``notify`` (if given). ``tools`` gives the pass's MCP server for an e-mail of the
-    week of a Monday: it changes only the coach's sessions from that week on (``_check``).
-    Returns what kept the pass from going through (in French, for ``/health``), None when
-    nothing did; a mailbox failure raises."""
+    ``to_garmin`` (if given; it reads where Tempo placed the sessions; its outcome is its own
+    ``status``), then notify the new problems with ``notify`` (if given). ``tools`` gives the
+    pass's MCP server for an e-mail of the week of a Monday: it changes only the coach's
+    sessions from that week on (``_check``). Returns what kept the pass from going through (in
+    French, for ``/health``), None when nothing did; a mailbox failure raises."""
     failures: list[str] = []
     for mail in mailbox.fetch(today - LOOKBACK, today):
         before = State.load(path)
@@ -368,7 +368,7 @@ def run_once(
         logger.warning("%s: the rest waits for the next pass", exc)
         failures.append(f"Le planning est injoignable ({exc}).")
     if to_garmin is not None:
-        to_garmin(state, today, lambda: state.save(path))
+        to_garmin(state, today, lambda: state.save(path), tempo)
     if notify is not None:
         notify_problems(state, notify)
         state.save(path)

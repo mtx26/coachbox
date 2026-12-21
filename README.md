@@ -15,7 +15,7 @@ flowchart LR
     coachbox -->|Claude API, coachbox's MCP tools| claude[Claude]
     lia[Lia] -->|MCP: same tools| coachbox
     ai[claude.ai] -->|MCP through the MCP gate: same tools| coachbox
-    coachbox -->|create_event, delete_event| tempo[Tempo]
+    coachbox -->|create_event, delete_event, list_activities| tempo[Tempo]
     coachbox -->|workout services, best effort| hag[Home Assistant: Garmin Connect integration]
     hag --> garmin[Garmin Connect, then the watch]
     coachbox -->|problems, once| ha[Home Assistant script.notifier]
