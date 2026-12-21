@@ -53,6 +53,8 @@ SETUP = (
     "ou intégration non configurée ou non chargée) : Paramètres > Appareils et services > "
     "Garmin Connect. Les séances partent ensuite vers Garmin à la passe suivante."
 )
+SETUP_URL = "/config/integrations/integration/garmin_connect"
+"""Home Assistant's page of the integration, which the notification of ``SETUP`` opens."""
 _RELOGIN = ("re-login required", "Not authenticated")
 """How the integration's error says that Garmin refused its tokens (ha-garmin 0.2.2)."""
 _GONE = "failed: 404"

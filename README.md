@@ -18,7 +18,7 @@ flowchart LR
     coachbox -->|create_event, delete_event| tempo[Tempo]
     coachbox -->|workout services, best effort| hag[Home Assistant: Garmin Connect integration]
     hag --> garmin[Garmin Connect, then the watch]
-    coachbox -->|problems, once| ha[Home Assistant notify service]
+    coachbox -->|problems, once| ha[Phones, through Home Assistant]
 ```
 
 ## Install
@@ -40,7 +40,7 @@ uses it with `COACHBOX_HA_URL` and its Home Assistant token
 - **Lia and claude.ai:** connect them to `http://<host>:8000/mcp`. The tools:
   [docs/mcp.md](docs/mcp.md).
 - **Monitoring:** probe `http://<host>:8000/health`; it answers 200 when the last pass went
-  through. Each problem is notified once through Home Assistant.
+  through. Each problem is notified once to the phones set, through Home Assistant.
 
 ## Documentation
 

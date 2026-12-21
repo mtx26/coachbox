@@ -16,15 +16,22 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Self
+from typing import Annotated, Any, Self
 from zoneinfo import ZoneInfo
 
 import httpx2
 import uvicorn
 from anthropic import AsyncAnthropic
 from mcp.server.mcpserver import MCPServer
-from pydantic import AwareDatetime, Field, SecretStr, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import (
+    AwareDatetime,
+    Field,
+    SecretStr,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from coachbox import garmin
 from coachbox.claude import Claude
@@ -38,6 +45,10 @@ from coachbox.tempo import Tempo
 logger = logging.getLogger("coachbox")
 SECRETS_DIR = Path("/run/secrets")
 INTERVAL = timedelta(minutes=30)
+
+
+Phone = Annotated[str, StringConstraints(pattern=r"^notify\.mobile_app_\w+$")]
+"""A phone's Home Assistant service, created by the Companion App."""
 
 
 class Settings(BaseSettings):
@@ -79,15 +90,14 @@ class Settings(BaseSettings):
     held by the home's MCP gate (infrastructure#10)."""
     ha_url: str | None = None
     """Optional, Home Assistant's URL, e.g. ``http://homeassistant:8123``: with
-    ``ha_notify_token``, each problem is notified once through ``ha_notify_service``, and the
+    ``ha_notify_token``, each problem is notified once to ``ha_notify_phones``, and the
     sessions go to Garmin through its Garmin Connect integration, when it is loaded."""
     ha_notify_token: SecretStr | None = None
     """Docker secret ``coachbox_ha_notify_token``, optional: a long-lived access token of Home
     Assistant (a user without administrator rights is enough)."""
-    ha_notify_service: str = Field("notify.notify", pattern=r"^notify\.\w+$")
-    """The Home Assistant service that notifies a problem, ``notify.<service>`` (a phone's
-    ``notify.mobile_app_*``, a notification intermediary...), in the format of the Companion
-    App."""
+    ha_notify_phones: Annotated[list[Phone], NoDecode] = []
+    """The phones notified of each problem: their Home Assistant services
+    ``notify.mobile_app_<device>``, separated by commas. None: nothing is notified."""
     ha_notify_title: str = "coachbox"
     """The title of the notifications."""
     ha_timeout: float = Field(30.0, gt=0)
@@ -102,6 +112,13 @@ class Settings(BaseSettings):
     since: AwareDatetime | None = None
     """Optional, ISO 8601 with its offset: an e-mail sent before (``Date`` header) is never
     read, e.g. the e-mails an earlier reader already imported (docs/configuration.md)."""
+
+    @field_validator("ha_notify_phones", mode="before")
+    @classmethod
+    def _phones(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return [phone.strip() for phone in value.split(",") if phone.strip()]
+        return value
 
     @model_validator(mode="after")
     def _tokens(self) -> Self:
@@ -151,7 +168,10 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
                     timeout=settings.ha_timeout,
                 )
             )
-            notify = Notifier(ha, settings.ha_notify_service, settings.ha_notify_title)
+            if settings.ha_notify_phones:
+                notify = Notifier(ha, settings.ha_notify_phones, settings.ha_notify_title)
+            else:
+                logger.info("no phone in COACHBOX_HA_NOTIFY_PHONES: nothing is notified")
             if settings.garmin:
                 to_garmin = garmin.Sync(ha, settings.garmin_timeout)
 
