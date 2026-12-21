@@ -16,7 +16,8 @@ Reference of every setting, file and port.
 | `COACHBOX_TIMEZONE` | `Europe/Brussels` | Tempo's time zone: the day that is « today », the day of an e-mail, and the day Tempo placed a session on ([Garmin](garmin.md#the-day-sent-to-garmin)). |
 | `COACHBOX_STATE_FILE` | `/state/state.json` | The state file. |
 | `COACHBOX_HA_URL` | none | Home Assistant, e.g. `http://homeassistant:8123`. With the secret `coachbox_ha_notify_token`, the problems are notified ([Monitoring](monitoring.md#notifications)) and the sessions go to Garmin through its Garmin Connect integration ([Garmin](garmin.md)). |
-| `COACHBOX_HA_NOTIFY_SERVICE` | `script.notifier` | The Home Assistant service that notifies a problem, `<domain>.<service>`. It takes the fields `title`, `message`, `sujet` and `urgence`. |
+| `COACHBOX_HA_NOTIFY_SERVICE` | `notify.notify` | The Home Assistant `notify.*` service that notifies a problem, in the format of the Companion App ([Monitoring](monitoring.md#notifications)): a phone's `notify.mobile_app_<device>`, or a notification intermediary that applies the home's rules, such as quiet nights. |
+| `COACHBOX_HA_NOTIFY_TITLE` | `coachbox` | The title of the notifications. |
 | `COACHBOX_HA_TIMEOUT` | `30` | Seconds Home Assistant may take to answer a notification, or the question whether the Garmin integration is loaded. |
 | `COACHBOX_GARMIN` | `true` | `false`: never send to Garmin, even when Home Assistant has the integration. |
 | `COACHBOX_GARMIN_TIMEOUT` | `180` | Seconds a Garmin service call may take in Home Assistant, which calls Garmin, then refreshes its own data (up to 60 s), before it answers ([Garmin](garmin.md#no-duplicates)). |
@@ -47,7 +48,7 @@ coachbox stops at startup, with an error that names the setting, when:
   example);
 - `coachbox_lia_token` and `coachbox_claude_token` are the same: each client must be revocable
   alone;
-- `COACHBOX_HA_NOTIFY_SERVICE` is not `<domain>.<service>`, `COACHBOX_COACH_DAYS` is neither
+- `COACHBOX_HA_NOTIFY_SERVICE` is not `notify.<service>`, `COACHBOX_COACH_DAYS` is neither
   `flexible` nor `fixed`, or a timeout is not a positive number.
 
 ## Files

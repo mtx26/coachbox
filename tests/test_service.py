@@ -522,7 +522,10 @@ def test_a_refused_session_whose_day_is_past_is_no_longer_a_problem(box: Box) ->
     assert problems(box) == {}
 
 
-def test_home_assistant_s_notifier_receives_the_problem() -> None:
+def test_a_problem_is_notified_in_the_format_of_the_companion_app() -> None:
+    """A ``notify.*`` service of Home Assistant, e.g. a notification intermediary: grouped and
+    tagged ``coach`` (a new problem replaces the last one shown), with a sound by day
+    (``active``)."""
     received: list[tuple[str, dict[str, Any]]] = []
 
     def ha(request: httpx2.Request) -> httpx2.Response:
@@ -530,15 +533,18 @@ def test_home_assistant_s_notifier_receives_the_problem() -> None:
         return httpx2.Response(200, json=[])
 
     with httpx2.Client(base_url="http://ha", transport=httpx2.MockTransport(ha)) as http:
-        Notifier(http, "script.notifier_coach")("Séance refusée")
+        Notifier(http, "notify.mobile_app_phone", "Entraînement")("Séance refusée")
     assert received == [
         (
-            "/api/services/script/notifier_coach",
+            "/api/services/notify/mobile_app_phone",
             {
-                "title": "coachbox",
+                "title": "Entraînement",
                 "message": "Séance refusée",
-                "sujet": "coach",
-                "urgence": "important",
+                "data": {
+                    "group": "coach",
+                    "tag": "coach",
+                    "push": {"interruption-level": "active"},
+                },
             },
         )
     ]
