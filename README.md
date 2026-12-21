@@ -1,9 +1,15 @@
 # coachbox
 
-coachbox is my personal running-coach service. It reads the coach's e-mails with Claude, keeps
-each session as a structured session (warm-up, repeated blocks, pace or heart rate, recovery,
-cool-down), and sends it to my planning, Tempo, and to Garmin Connect, which puts it on my watch.
-Lia, the household assistant, and claude.ai create, change and delete sessions with the same
+[![Release](https://img.shields.io/github/v/release/mtx26/coachbox)](https://github.com/mtx26/coachbox/releases/latest)
+[![CI](https://github.com/mtx26/coachbox/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/mtx26/coachbox/actions/workflows/ci.yml?query=branch%3Amain)
+[![Python 3.13](https://img.shields.io/badge/Python-3.13-3776AB.svg)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+coachbox is a running-coach service. It reads a coach's training e-mails with Claude, keeps each
+session as a structured session (warm-up, repeated blocks, pace or heart rate, recovery,
+cool-down), and sends it to the [Tempo](https://github.com/mtx26/Tempo) planner and to Garmin
+Connect, which puts it on the watch. [Lia](https://github.com/mtx26/Lia), a conversational
+assistant for Home Assistant, and claude.ai create, change and delete sessions with the same
 tools.
 
 coachbox is independent of Tempo: it is a client of Tempo's API, with its own token, like any
@@ -20,6 +26,24 @@ flowchart LR
     hag --> garmin[Garmin Connect, then the watch]
     coachbox -->|problems, once| ha[Phones, through Home Assistant]
 ```
+
+## Features
+
+- **Reads the coach's e-mails**: only the coach's exact address, authenticated by the receiving
+  server; IMAP, read only.
+- **Structured sessions** checked by strict schemas: what Claude is unsure of stays empty.
+- **Planner and watch**: each session goes to Tempo and, through Home Assistant's Garmin Connect
+  integration, to Garmin Connect.
+- **MCP server**: Lia and claude.ai see and edit the same sessions.
+- **Monitoring**: a `/health` probe, and each problem notified once to the chosen phones.
+
+## Requirements
+
+- A Docker host.
+- An IMAP mailbox that receives the coach's e-mails.
+- A [Claude API](https://platform.claude.com/settings/keys) key.
+- A [Tempo](https://github.com/mtx26/Tempo) server and its API token.
+- Optional: Home Assistant, for the notifications and Garmin Connect.
 
 ## Install
 
@@ -59,7 +83,10 @@ are in French. The docs quote them exactly, between « ».
 | [Operations](docs/operations.md) | How-to | Deploy, upgrade, read everything again, roll back. |
 | [Development](docs/development.md) | How-to | Run the checks, release, add an e-mail type. |
 
+## Support
+
+Report bugs and ask questions in [GitHub issues](https://github.com/mtx26/coachbox/issues).
+
 ## License
 
-The source code of coachbox is published under the [MIT license](LICENSE). Copyright (c) 2026
-Matis Gillet.
+coachbox is released under the [MIT License](LICENSE).
