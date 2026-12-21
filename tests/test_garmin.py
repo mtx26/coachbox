@@ -341,8 +341,8 @@ def test_a_failure_half_way_is_never_a_duplicate(passes: Pass) -> None:
     assert passes.run() == [("upload", "Fractionné"), ("upload", "Footing")]
     status = passes.sync.status
     assert status is not None and status.error == (
-        "Envoi à Garmin de la séance « Footing » (27/11) impossible (ConnectionError) : "
-        "nouvel essai à la prochaine passe."
+        "Envoi d'une séance à Garmin impossible (ConnectionError) : nouvel essai à la prochaine "
+        "passe ; la séance est dans le journal."
     )
     assert passes.state.garmin["s1"].schedule_id is None  # the workout is kept, not uploaded again
     passes.account.failing = set()
@@ -368,8 +368,8 @@ def test_a_failed_removal_or_send_to_the_watch_is_said_and_the_removal_tried_aga
     passes.account.failing = {"delete"}
     assert passes.run() == [("unschedule", 102)]
     assert status.error == (
-        "Retrait de Garmin de la séance « Fractionné » impossible (ConnectionError) : nouvel "
-        "essai à la prochaine passe."
+        "Retrait d'une séance de Garmin impossible (ConnectionError) : nouvel essai à la "
+        "prochaine passe ; la séance est dans le journal."
     )
     assert "s1" in passes.state.garmin  # kept until Garmin removes it
     passes.account.failing = set()

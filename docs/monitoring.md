@@ -46,6 +46,10 @@ expects 200.
 
 Garmin never changes the HTTP status: it only fills the `garmin` field.
 
+Anyone who reaches the port may read `/health`: its messages give a generic cause (a fixed
+reason, an HTTP status or an exception name), never a session, an e-mail or what a service
+answered. The log has the details.
+
 ```json
 {
   "status": "ok",
@@ -64,7 +68,7 @@ Garmin never changes the HTTP status: it only fills the `garmin` field.
 | `problem` | `null`, or the reason for 503, in French (next table). |
 | `garmin` | `null` without a Garmin account (no secrets, no tokens) and before the first pass. Otherwise an object (below). |
 | `garmin.synced` | End of the last pass after which Garmin matched the sessions: nothing left to send. `null` before the first. |
-| `garmin.error` | The last Garmin error, in French ([Garmin](garmin.md#failures)). It stays after a later pass succeeds. |
+| `garmin.error` | The last Garmin error, in French, without the session it concerns ([Garmin](garmin.md#failures)). It stays after a later pass succeeds. |
 | `garmin.error_at` | The time of `garmin.error`. |
 
 Compare `garmin.error_at` with `garmin.synced` to know whether the error is still current.
@@ -89,6 +93,7 @@ secret:
 - one per element sent to Tempo (Tempo's result: `created`, `updated`, `unchanged`,
   `proposed`), and per refusal or wait (the reason);
 - for Garmin: `Garmin: <id> created (workout <n>)`, `updated`, `scheduled on <day>`,
-  `moved to <day>`, `removed`; a warning per failure with its reason; `Garmin needs a login by
-  hand: python -m coachbox garmin-login`; once, without an account, `Garmin: no account (…):
-  nothing sent`.
+  `moved to <day>`, `removed`; a warning per failure with its reason (`Garmin: sending <id>
+  (<day>) failed (<reason>)`, `Garmin: removing <id> failed (<reason>)`, `Garmin unavailable
+  (<reason>): …`); `Garmin needs a login by hand: python -m coachbox garmin-login`; once,
+  without an account, `Garmin: no account (…): nothing sent`.

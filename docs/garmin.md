@@ -130,13 +130,15 @@ needed by hand is notified.
 | `garmin.error` | When | Then |
 |---|---|---|
 | « Garmin est injoignable (<reason>) : nouvel essai à la prochaine passe. » | The login failed: network, Garmin down or blocking the client. | Everything waits for the next pass. |
-| « Envoi à Garmin de la séance « <title> » (<dd/mm>) impossible (<reason>) : nouvel essai à la prochaine passe. » | Garmin refused or failed a call for one session. | The other sessions go on; this one is tried again at the next pass. |
-| « Retrait de Garmin de la séance « <title> » impossible (<reason>) : nouvel essai à la prochaine passe. » | Removing a workout failed. | Tried again at the next pass. |
+| « Envoi d'une séance à Garmin impossible (<reason>) : nouvel essai à la prochaine passe ; la séance est dans le journal. » | Garmin refused or failed a call for one session. | The other sessions go on; this one is tried again at the next pass. |
+| « Retrait d'une séance de Garmin impossible (<reason>) : nouvel essai à la prochaine passe ; la séance est dans le journal. » | Removing a workout failed. | Tried again at the next pass. |
 | « Envoi des entraînements à la montre impossible (<reason>) ; ils sont dans le calendrier Garmin. » | The send to the devices failed. | Sent again with the next change. |
 | The login problem above | A login by hand is needed. | [By itself](#by-itself). |
 
 `<reason>` is the HTTP status (`HTTP 503`), else the name of the exception; never the text
-Garmin answered.
+Garmin answered. `/health` is open to anyone: its messages never name a session (title, day
+or id). The log line of the failure gives the session's id and day
+([Monitoring](monitoring.md#logs)).
 
 If Garmin blocks the library durably, the planned fallback is intervals.icu (decision of 21/12,
 #1). It is not implemented.

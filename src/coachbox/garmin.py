@@ -269,7 +269,8 @@ def login(
 
 @dataclass
 class Status:
-    """Garmin's side of the passes, for ``/health``."""
+    """Garmin's side of the passes, for ``/health``, which anyone may read: its messages never
+    name a session (title, day, id) nor quote Garmin; the log does."""
 
     synced: datetime | None = None
     """When Garmin last matched the sessions (end of a pass with nothing left to send)."""
@@ -364,10 +365,9 @@ class Sync:
                 _remove(api, state.garmin[ref])
             except Exception as exc:
                 logger.warning("Garmin: removing %s failed (%s)", ref, _reason(exc))
-                title = state.garmin[ref].workout.get("workoutName")
                 failures.append(
-                    f"Retrait de Garmin de la séance « {title} » impossible ({_reason(exc)}) : "
-                    "nouvel essai à la prochaine passe."
+                    f"Retrait d'une séance de Garmin impossible ({_reason(exc)}) : nouvel essai "
+                    "à la prochaine passe ; la séance est dans le journal."
                 )
                 continue
             del state.garmin[ref]
@@ -378,10 +378,10 @@ class Sync:
             try:
                 moved |= self._send(api, state, ref, when, made, save)
             except Exception as exc:
-                logger.warning("Garmin: sending %s failed (%s)", ref, _reason(exc))
+                logger.warning("Garmin: sending %s (%s) failed (%s)", ref, when, _reason(exc))
                 failures.append(
-                    f"Envoi à Garmin de la séance « {made.workoutName} » ({when:%d/%m}) "
-                    f"impossible ({_reason(exc)}) : nouvel essai à la prochaine passe."
+                    f"Envoi d'une séance à Garmin impossible ({_reason(exc)}) : nouvel essai à "
+                    "la prochaine passe ; la séance est dans le journal."
                 )
         if moved:
             try:

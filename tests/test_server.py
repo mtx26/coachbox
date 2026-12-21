@@ -3,6 +3,7 @@ with the same tools for both, a pass on request, each client with its own token;
 strict tool use."""
 
 import json
+import logging
 import socket
 import threading
 import time
@@ -15,13 +16,14 @@ import anyio
 import httpx2
 import pytest
 import uvicorn
+from fake_garmin import FakeGarmin
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from pydantic import ValidationError
 
 from coachbox.__main__ import Settings, account
 from coachbox.coach import Report
-from coachbox.garmin import LOGIN, Account, Status
+from coachbox.garmin import LOGIN, Account, Status, Sync
 from coachbox.server import Health, app, build
 from coachbox.service import Outcome, Sent, State
 from coachbox.session import Session
@@ -216,6 +218,34 @@ def test_health_says_how_garmin_went_without_changing_its_status(tmp_path: Path)
             "error_at": "2026-11-20T08:00:00+00:00",
         },
     }
+
+
+def test_health_never_tells_a_session_to_anyone(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """/health has no token: a Garmin failure is told there without the session (its title,
+    day or id), which only the log gives."""
+    account = FakeGarmin()
+    to_garmin = Sync(account)
+    state = State(sessions={"0123456789ab": session("Séance secrète", date(2026, 11, 26))})
+    health = Health()
+    guarded = served(tmp_path / "state.json", health=health)
+    for failing in ({"upload"}, {"delete"}):  # sending, then removing
+        account.failing = failing
+        with caplog.at_level(logging.WARNING):
+            to_garmin(state, TODAY, lambda: None)
+        health.garmin = to_garmin.status
+        sent = ask(guarded, "/health", None, "GET")
+        said = json.loads(sent[1]["body"])
+        body = json.dumps(said, ensure_ascii=False)  # as read, not \u-escaped
+        error = said["garmin"]["error"]
+        assert sent[0]["status"] == 200 and error.startswith(("Envoi", "Retrait"))
+        assert "Séance secrète" not in body and "0123456789ab" not in body
+        assert "26/11" not in error and "2026-11-26" not in error and "101" not in error
+        assert "0123456789ab" in caplog.text  # the log says which one
+        account.failing = set()
+        to_garmin(state, TODAY, lambda: None)  # sent, then removed
+        state.sessions.clear()
 
 
 def test_lia_and_claude_reach_the_server_over_http_with_their_tokens(tmp_path: Path) -> None:
