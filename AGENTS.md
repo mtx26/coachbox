@@ -20,7 +20,8 @@ Réponds toujours en français. Le code et ses commentaires sont en anglais.
 - Seuls les e-mails de l'expéditeur exact, authentifiés par le serveur de réception, sont lus.
 - Aucun secret dans le dépôt, les journaux ou l'image ; secrets Docker seulement.
 - Validation : `uv run ruff format --check .`, `uv run ruff check .`, `uv run mypy src tests`,
-  `uv run pytest -q`. Les tests simulent l'API Claude (appels d'outils rejoués), Tempo et
-  IMAP, jamais de service réel.
-- L'image est construite par la CI, pas en local. README à jour quand la configuration ou
+  `uv run pytest -q`. Les tests simulent l'API Claude (appels d'outils rejoués), Tempo,
+  IMAP et Garmin, jamais de service réel.
+- L'image est construite par la CI, pas en local. Documentation en anglais : README court,
+  un sujet par fichier dans docs/, à jour quand le comportement, la configuration ou
   l'exploitation change.

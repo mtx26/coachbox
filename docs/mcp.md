@@ -1,0 +1,69 @@
+# MCP server
+
+coachbox serves an MCP server on port 8000 (`/mcp`, Streamable HTTP, `Bearer` token):
+
+- to Lia, the household assistant ([maison](https://github.com/mtx26/maison)), with the secret
+  `coachbox_lia_token`;
+- to claude.ai, through the household MCP gate that holds the secret `coachbox_claude_token`.
+
+Both have **the same tools and the same rights** (decision of 21/12, #5). Each client has its
+own token, revocable alone: the two must differ, otherwise the service stops at startup.
+Without either secret, `/mcp` refuses everything; an unknown token gets 401.
+
+The server's instructions say it: a coach's session is created by `save_session`, never in
+Tempo directly. The e-mail pass gives Claude the same tools, except `check_mail`
+([How it works](how-it-works.md#claude-and-the-tools)).
+
+## Tools
+
+### `coach_sessions`
+
+The sessions (those of the e-mails and those said in conversation), with their id, their
+origin (`origin`: `coach` or `conversation`), their steps, and whether the planning has them
+(`in_planning`).
+
+### `save_session`
+
+Saves a [structured session](sessions.md), new, or in place of the session whose `id` is given
+(replaced whole). Saved in conversation, a coach's session then has the origin
+`conversation`, even unchanged: the coach's next e-mail does not undo the user's change.
+
+The session goes to the planning **at once, without preview**, and to Garmin at the next pass
+([Garmin](garmin.md#when)). The result gives:
+
+| Field | Content |
+|---|---|
+| `id` | The session's id. |
+| `tempo` | Tempo's answer: `created`, `updated`, `unchanged`, `proposed` (the user changed it in Tempo), `refused`. |
+| `sent` | The element sent to Tempo. |
+| `problem` | Tempo's refusal with its reason, or Tempo unreachable (the session goes at the next pass). |
+
+A refusal is told in the conversation, never notified as well. In the e-mail pass, Claude is not
+the user: a refusal there is notified. An unknown id, or a session whose day (or week) is past,
+is refused with its reason.
+
+### `delete_session`
+
+Deletes the session `id` and removes it from the planning at once (`tempo`: `deleted`, or
+`kept` if the user changed it in Tempo, which keeps it and tells them). Its Garmin workout is
+removed at the next pass.
+
+### `check_mail`
+
+A pass at once, the same as every 30 minutes (never two at a time). The result gives the number
+of new e-mails read and the sessions. Claude reads each new e-mail (up to 5 minutes each): Lia's
+call (120 s by default) may time out before the pass ends, which goes on; `coach_sessions` then
+gives its result.
+
+## Changes and passes
+
+The `_meta` `lia/changed` of a result says whether the call changed something:
+
+- for `save_session` and `delete_session`: the session, even refused by Tempo or waiting for an
+  unreachable Tempo. If Claude then fails, Lia therefore does not say « Rien n'a été modifié ;
+  réessayez »: trying again would save it twice;
+- for `check_mail`: what Tempo received.
+
+A change and a pass never run at the same time. A change waits for the end of the pass, up to
+5 minutes per new e-mail (N e-mails: N × 5 minutes at most), plus the sending to Garmin. Lia's
+call may time out before; the change is then made afterwards, and `coach_sessions` shows it.

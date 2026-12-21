@@ -3,6 +3,7 @@ with the same tools for both, a pass on request, each client with its own token;
 strict tool use."""
 
 import json
+import logging
 import socket
 import threading
 import time
@@ -15,12 +16,14 @@ import anyio
 import httpx2
 import pytest
 import uvicorn
+from fake_garmin import FakeGarmin
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from pydantic import ValidationError
 
-from coachbox.__main__ import Settings
+from coachbox.__main__ import Settings, account
 from coachbox.coach import Report
+from coachbox.garmin import LOGIN, Account, Status, Sync
 from coachbox.server import Health, app, build
 from coachbox.service import Outcome, Sent, State
 from coachbox.session import Session
@@ -162,6 +165,11 @@ def test_settings_refuse_one_token_for_lia_and_claude(monkeypatch: pytest.Monkey
     # Left in the stack until the e-mails are checked with Claude (#6): ignored.
     monkeypatch.setenv("COACHBOX_VERTEX_PROJECT_ID", "project")
     assert Settings().claude_token is None  # both optional
+    # Garmin: optional too; its tokens next to the state file, in the state volume.
+    assert account(Settings()) == Account(Path("/state/garmin"))
+    monkeypatch.setenv("COACHBOX_GARMIN_EMAIL", " runner@example.org\n")
+    monkeypatch.setenv("COACHBOX_GARMIN_PASSWORD", "s3cret")
+    assert account(Settings()) == Account(Path("/state/garmin"), "runner@example.org", "s3cret")
     assert Settings().claude_model == "claude-sonnet-5-5"
     monkeypatch.setenv("COACHBOX_LIA_TOKEN", TOKEN)
     monkeypatch.setenv("COACHBOX_CLAUDE_TOKEN", CLAUDE)
@@ -178,7 +186,7 @@ def test_health_without_a_token_says_what_kept_the_last_pass_from_going_through(
     guarded = served(tmp_path / "state.json", health=health)
     sent = ask(guarded, "/health", None, "GET")
     assert sent[0]["status"] == 200
-    assert json.loads(sent[1]["body"]) == {"status": "ok", "problem": None}
+    assert json.loads(sent[1]["body"]) == {"status": "ok", "problem": None, "garmin": None}
     health.failure = "Le planning est injoignable (Tempo: HTTP 503)."
     sent = ask(guarded, "/health", None, "GET")
     assert sent[0]["status"] == 503
@@ -186,6 +194,58 @@ def test_health_without_a_token_says_what_kept_the_last_pass_from_going_through(
     health.failure = None
     health.finished = datetime.now(UTC) - timedelta(hours=2)  # the passes stopped
     assert ask(guarded, "/health", None, "GET")[0]["status"] == 503
+
+
+def test_health_says_how_garmin_went_without_changing_its_status(tmp_path: Path) -> None:
+    health = Health(garmin=Status())
+    guarded = served(tmp_path / "state.json", health=health)
+    assert json.loads(ask(guarded, "/health", None, "GET")[1]["body"])["garmin"] == {
+        "synced": None,
+        "error": None,
+        "error_at": None,
+    }
+    assert health.garmin is not None
+    health.garmin.failed(LOGIN, datetime(2026, 11, 20, 8, tzinfo=UTC))
+    health.garmin.synced = datetime(2026, 11, 20, 7, 30, tzinfo=UTC)
+    sent = ask(guarded, "/health", None, "GET")
+    assert sent[0]["status"] == 200
+    assert json.loads(sent[1]["body"]) == {
+        "status": "ok",
+        "problem": None,
+        "garmin": {
+            "synced": "2026-11-20T07:30:00+00:00",
+            "error": LOGIN,
+            "error_at": "2026-11-20T08:00:00+00:00",
+        },
+    }
+
+
+def test_health_never_tells_a_session_to_anyone(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """/health has no token: a Garmin failure is told there without the session (its title,
+    day or id), which only the log gives."""
+    account = FakeGarmin()
+    to_garmin = Sync(account)
+    state = State(sessions={"0123456789ab": session("Séance secrète", date(2026, 11, 26))})
+    health = Health()
+    guarded = served(tmp_path / "state.json", health=health)
+    for failing in ({"upload"}, {"delete"}):  # sending, then removing
+        account.failing = failing
+        with caplog.at_level(logging.WARNING):
+            to_garmin(state, TODAY, lambda: None)
+        health.garmin = to_garmin.status
+        sent = ask(guarded, "/health", None, "GET")
+        said = json.loads(sent[1]["body"])
+        body = json.dumps(said, ensure_ascii=False)  # as read, not \u-escaped
+        error = said["garmin"]["error"]
+        assert sent[0]["status"] == 200 and error.startswith(("Envoi", "Retrait"))
+        assert "Séance secrète" not in body and "0123456789ab" not in body
+        assert "26/11" not in error and "2026-11-26" not in error and "101" not in error
+        assert "0123456789ab" in caplog.text  # the log says which one
+        account.failing = set()
+        to_garmin(state, TODAY, lambda: None)  # sent, then removed
+        state.sessions.clear()
 
 
 def test_lia_and_claude_reach_the_server_over_http_with_their_tokens(tmp_path: Path) -> None:

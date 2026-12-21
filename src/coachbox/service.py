@@ -1,6 +1,7 @@
 """One pass: the new e-mails read by Claude, which saves or deletes their sessions with the MCP
-tools (each change sent to Tempo at once), then Tempo brought up to date with what waits; and
-a session saved or deleted in conversation (the same tools), sent to Tempo at once.
+tools (each change sent to Tempo at once), then Tempo brought up to date with what waits, then
+Garmin (``coachbox.garmin``, best effort); and a session saved or deleted in conversation (the
+same tools), sent to Tempo at once, to Garmin at the next pass.
 
 The state (a JSON file in the service's volume) keeps:
 - ``read``: the e-mails Claude has read (its final answer valid); the others are read again at
@@ -13,10 +14,11 @@ The state (a JSON file in the service's volume) keeps:
 - ``said``: the sessions said in conversation (created there, or a coach's session saved
   there), which an e-mail never changes; the others come from the coach's e-mails;
 - ``sent``: per external id, the last element sent to Tempo and whether Tempo has it;
+- ``garmin``: per external id, the session's Garmin workout and calendar entry;
 - ``problems``: what the coach sent that did not reach the planning, in French for the user
   (each one notified once, ``notified``): an e-mail Claude could not read (until it is read),
   a session without a clear day or week, a session Tempo refused (until it accepts it or the
-  session is removed) or refused to remove.
+  session is removed) or refused to remove, a login Garmin needs by hand (``garmin``).
 
 Tempo receives what differs: a new or changed element (``create_event``), a removed one
 (``delete_event``). Tempo unavailable: the rest waits for the next pass. A refusal (422) is
@@ -39,6 +41,7 @@ from pydantic import BaseModel, Field, field_validator
 from coachbox import coach
 from coachbox.claude import Claude, ClaudeUnavailableError
 from coachbox.coach import Report
+from coachbox.garmin import Scheduled, Sync
 from coachbox.mail import Mail
 from coachbox.session import Session
 from coachbox.tempo import RefusedError, Tempo, TempoUnavailableError
@@ -58,8 +61,10 @@ class State(BaseModel):
     read: list[str] = []
     sessions: dict[str, Session] = {}
     sent: dict[str, Sent] = {}
+    garmin: dict[str, Scheduled] = {}
     problems: dict[str, str] = {}
-    """By e-mail (``<Message-ID>``) or session (external id): why it is not in the planning."""
+    """By e-mail (``<Message-ID>``) or session (external id): why it is not in the planning;
+    ``garmin``: Garmin needs a login by hand."""
     notified: dict[str, str] = {}
     """The problems already notified, with the reason notified (a new reason is notified)."""
     said: set[str] = set()
@@ -307,13 +312,15 @@ def run_once(
     path: Path,
     today: date,
     notify: Callable[[str], None] | None = None,
+    to_garmin: Sync | None = None,
 ) -> str | None:
     """Read the new e-mails with Claude, whose tools write the state and Tempo (stopping at the
-    first e-mail it could not read), bring Tempo up to date with what waits, then notify the
-    new problems with ``notify`` (if given). ``tools`` gives the pass's MCP server for an
-    e-mail of the week of a Monday: it changes only the coach's sessions from that week on
-    (``_check``). Returns what kept the pass from going through (in French, for ``/health``),
-    None when nothing did; a mailbox failure raises."""
+    first e-mail it could not read), bring Tempo up to date with what waits, then Garmin with
+    ``to_garmin`` (if given; its outcome is its own ``status``), then notify the new problems
+    with ``notify`` (if given). ``tools`` gives the pass's MCP server for an e-mail of the
+    week of a Monday: it changes only the coach's sessions from that week on (``_check``).
+    Returns what kept the pass from going through (in French, for ``/health``), None when
+    nothing did; a mailbox failure raises."""
     failures: list[str] = []
     for mail in mailbox.fetch(today - LOOKBACK, today):
         before = State.load(path)
@@ -358,6 +365,8 @@ def run_once(
     except TempoUnavailableError as exc:
         logger.warning("%s: the rest waits for the next pass", exc)
         failures.append(f"Le planning est injoignable ({exc}).")
+    if to_garmin is not None:
+        to_garmin(state, today, lambda: state.save(path))
     if notify is not None:
         notify_problems(state, notify)
         state.save(path)
