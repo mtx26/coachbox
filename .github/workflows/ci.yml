@@ -64,7 +64,7 @@ jobs:
         with:
           images: ghcr.io/mtx26/coachbox
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=edge
             type=sha,format=short
             type=semver,pattern={{version}}
       - uses: docker/build-push-action@v6

@@ -148,7 +148,8 @@ s'arrête au démarrage en le nommant.
 ## Exploitation
 
 - Image `ghcr.io/mtx26/coachbox`, construite et publiée par la CI (`.github/workflows/ci.yml`)
-  après les contrôles, sur `main` (`latest`, `sha-<court>`) et sur une étiquette `vX.Y.Z`.
+  après les contrôles, sur `main` (`edge`, `sha-<court>`) et sur une étiquette `vX.Y.Z` (`X.Y.Z`,
+  `latest`) : `latest` est toujours la dernière release.
   Utilisateur non root (uid 10003), prévue pour une racine en lecture seule : seul le volume
   `/state` est écrit (`read_only: true` et un volume nommé sur `/state` dans la pile).
 - Réseau : sortie Internet (IMAP, Vertex AI), accès à l'API de Tempo et, pour les
