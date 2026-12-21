@@ -15,10 +15,12 @@ from typing import Any
 import httpx2
 import pytest
 from fake_claude import FakeClaude, call, calls, error, message, report, saving
+from fake_garmin import FakeGarmin
 from mcp.server.mcpserver import MCPServer
 
 from coachbox import coach
 from coachbox.claude import Claude
+from coachbox.garmin import LOGIN, Sync
 from coachbox.mail import Mail
 from coachbox.notify import Notifier
 from coachbox.server import build
@@ -91,6 +93,7 @@ class Box:
         self.notified: list[str] = []
         self.ha_down = False
         self.failure: str | None = None
+        self.garmin = Sync(FakeGarmin())
 
     def fetch(self, since: date, today: date) -> list[Mail]:
         assert (since, today) == (date(2026, 11, 6), TODAY)
@@ -126,7 +129,9 @@ class Box:
                 return build(self.path, lambda work: work(tempo, TODAY), mail_week=week)
 
             claude = Claude(self.claude.client, "claude-sonnet-5-5")
-            self.failure = run_once(self, claude, tools, tempo, self.path, TODAY, self.notify)
+            self.failure = run_once(
+                self, claude, tools, tempo, self.path, TODAY, self.notify, self.garmin
+            )
         return self.api.calls[before:]
 
     def say(self, edit: Callable[[Path, Tempo], Outcome]) -> Outcome:
@@ -138,6 +143,12 @@ class Box:
         """A session saved in conversation: its outcome."""
         told = Session.model_validate(fields)
         return self.say(lambda path, tempo: save(path, tempo, TODAY, told, ref))
+
+    def account(self) -> FakeGarmin:
+        """The Garmin account, simulated."""
+        account = self.garmin.account
+        assert isinstance(account, FakeGarmin)
+        return account
 
     def notify(self, message: str) -> None:
         if self.ha_down:
@@ -526,6 +537,42 @@ def test_home_assistant_s_notifier_receives_the_problem() -> None:
     ]
 
 
+def test_garmin_down_never_keeps_a_session_from_tempo(box: Box) -> None:
+    box.account().down = True
+    box.receive("m1", calls(saving(session("Footing", "2026-11-25"))), report())
+    footing_sent = box.run()
+    footing = box.ids()["Footing"]
+    assert footing_sent == [("create_event", element(footing, "Footing", "2026-11-25"))]
+    assert box.failure is None  # /health keeps 200: Garmin has a field of its own
+    status = box.garmin.status
+    assert status is not None and status.error is not None and "injoignable" in status.error
+    box.account().down = False
+    assert box.run() == [] and len(box.claude.asked) == 2  # retried alone
+    assert box.account().calls == [
+        ("upload", "Footing"),
+        ("schedule", 101, "2026-11-25"),
+        ("send",),
+    ]
+
+
+def test_a_session_said_in_conversation_reaches_garmin_at_the_next_pass(box: Box) -> None:
+    box.tell(session("Côtes", "2026-11-24"))
+    assert box.account().calls == []  # the conversation answers without waiting for Garmin
+    box.run()
+    assert box.account().calls[0] == ("upload", "Côtes")
+
+
+def test_a_login_garmin_needs_by_hand_is_notified_once(box: Box) -> None:
+    box.account().refused = True
+    box.tell(session("Footing", "2026-11-25"))
+    for _ in range(3):
+        box.run()
+    assert box.notified == [LOGIN] and box.failure is None
+    box.account().refused = False
+    box.run()
+    assert problems(box) == {} and State.load(box.path).notified == {}
+
+
 def said(title: str, day: str | None, **fields: Any) -> Session:
     """A session said in conversation (invented)."""
     return Session.model_validate(
@@ -892,7 +939,7 @@ def step(kind: str, **fields: Any) -> dict[str, Any]:
 
 
 def test_the_way_back_to_0_5_0_keeps_the_notes_and_duration_tempo_has(box: Box) -> None:
-    """The README's conversion of the state for coachbox 0.5.0, which sends a session's notes
+    """The documented conversion of the state for coachbox 0.5.0, which sends a session's notes
     and duration as they are: kept as Tempo has them (the steps in words, the duration from the
     steps), 0.5.0 sends again only what it cannot keep (a fixed training: flexible)."""
     intervals = said(
@@ -911,10 +958,10 @@ def test_the_way_back_to_0_5_0_keeps_the_notes_and_duration_tempo_has(box: Box) 
         ],
     )
     saved = box.say(lambda path, tempo: save(path, tempo, TODAY, intervals))
-    readme = Path(__file__).parents[1].joinpath("README.md").read_text(encoding="utf-8")
-    match = re.search(r"jq '([^']+)' state\.json > state\.0\.5\.json", readme)
+    docs = Path(__file__).parents[1].joinpath("docs", "operations.md")
+    match = re.search(r"jq '([^']+)' state\.json > state\.0\.5\.json", docs.read_text("utf-8"))
     assert match is not None
-    converted = subprocess.run(  # noqa: S603 - the README's own filter, on a test state
+    converted = subprocess.run(  # noqa: S603 - the documented filter, on a test state
         [str(shutil.which("jq")), match[1], str(box.path)],
         capture_output=True,
         check=True,

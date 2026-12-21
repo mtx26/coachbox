@@ -15,13 +15,14 @@ Served at ``/mcp`` with each client's own bearer token (Docker secrets ``coachbo
 ``coachbox_claude_token``).
 
 The same HTTP app serves ``GET /health`` without a token, for the monitoring: whether the last
-pass went through (mailbox, Claude, Tempo).
+pass went through (mailbox, Claude, Tempo), and how Garmin went, which never changes the HTTP
+status (best effort).
 """
 
 import hmac
 import json
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,7 @@ from mcp.server.mcpserver.tools import Tool
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from coachbox import service
+from coachbox.garmin import Status
 from coachbox.service import ChangeError, Outcome, State
 from coachbox.session import Session
 from coachbox.tempo import Tempo
@@ -153,6 +155,8 @@ class Health:
     """What kept the last pass from going through, in French; None: it went through."""
     finished: datetime = field(default_factory=lambda: datetime.now(UTC))
     """When the last pass ended (the start of the process before the first one)."""
+    garmin: Status | None = None
+    """Garmin's side of the passes; None: no account, nothing is sent."""
 
     def problem(self, every: timedelta) -> str | None:
         if datetime.now(UTC) - self.finished > 2 * every:
@@ -176,8 +180,13 @@ def app(server: MCPServer, tokens: Mapping[str, str], health: Health, every: tim
             return
         if scope["path"] == "/health":
             problem = health.problem(every)
-            body = {"status": "ok" if problem is None else "error", "problem": problem}
-            await respond(send, 200 if problem is None else 503, json.dumps(body).encode())
+            body = {
+                "status": "ok" if problem is None else "error",
+                "problem": problem,
+                "garmin": None if health.garmin is None else asdict(health.garmin),
+            }
+            encoded = json.dumps(body, default=datetime.isoformat).encode()
+            await respond(send, 200 if problem is None else 503, encoded)
             return
         given = dict(scope["headers"]).get(b"authorization", b"")
         if not any(hmac.compare_digest(given, f"Bearer {t}".encode()) for t in tokens.values()):

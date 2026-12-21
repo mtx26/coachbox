@@ -1,5 +1,5 @@
 """A structured running session: what the MCP tools save (Lia, claude.ai, the e-mail pass), what
-Tempo receives as readable text, and later the Garmin workout (#1).
+Tempo receives as readable text, and the Garmin workout (``coachbox.garmin``).
 
 The steps follow the workout models of python-garminconnect 0.3.22 (``garminconnect.workout``),
 so that the Garmin conversion stays a mapping: a block repeated once is its steps
