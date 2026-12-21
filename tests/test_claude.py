@@ -138,6 +138,15 @@ def test_an_e_mail_read_for_too_long_is_given_up(
     assert api.asked == []
 
 
+def test_claude_is_asked_at_most_20_times_per_e_mail(tmp_path: Path) -> None:
+    # Each call is billed, and an e-mail that fails is read again at each pass for 14 days.
+    turns = [calls(call("coach_sessions")) for _ in range(20)]
+    claude, api = reader(tmp_path, *turns, report())
+    with pytest.raises(ClaudeUnavailableError, match=r"^réponse coupée$"):
+        claude.read(Report, "Lis.", "E-mail")
+    assert len(api.asked) == 20
+
+
 def test_one_usage_line_per_call_without_the_e_mail(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

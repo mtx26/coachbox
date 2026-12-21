@@ -40,6 +40,9 @@ EFFORT: Final = "medium"
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 READ_SECONDS = 300.0
 """At most for one e-mail, its tool calls included: the pass holds the lock of the changes."""
+TURNS = 20
+"""Model calls at most for one e-mail: each is billed, and an e-mail that fails is read again
+at each pass."""
 
 
 class ClaudeUnavailableError(Exception):
@@ -72,7 +75,8 @@ class Claude:
 
     def read[T: BaseModel](self, schema: type[T], instruction: str, text: str) -> T:
         """Claude reads ``text`` following ``instruction``, calls the tools, then answers as
-        ``schema`` (raises ``ClaudeUnavailableError``; the calls made before stay made)."""
+        ``schema`` (raises ``ClaudeUnavailableError``; the calls made before stay made, for
+        the caller to undo)."""
         return anyio.run(self._read, schema, instruction, text)
 
     async def _read[T: BaseModel](self, schema: type[T], instruction: str, text: str) -> T:
@@ -101,6 +105,8 @@ class Claude:
             runner = client.beta.messages.tool_runner(
                 model=self._model,
                 max_tokens=MAX_TOKENS,
+                # Its last turn then ends on tool calls: « réponse coupée ».
+                max_iterations=TURNS,
                 system=instruction,
                 tools=[async_mcp_tool(tool, mcp.session, strict=True) for tool in listed.tools],
                 messages=[{"role": "user", "content": text}],

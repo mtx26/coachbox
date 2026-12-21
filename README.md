@@ -48,11 +48,16 @@ Une passe toutes les 30 minutes (`python -m coachbox`) :
    Pydantic `Report` : les titres des séances qu'il n'a pas pu enregistrer faute de jour clair
    (un entraînement : ni de semaine claire). Sans compte rendu valide (API indisponible,
    limite ou crédit atteint, clé refusée, refus de Claude même après le modèle de repli,
-   réponse coupée ou hors du schéma, plus de 5 minutes pour l'e-mail), l'e-mail reste en
-   attente et sera relu à la passe suivante ; les e-mails suivants attendent aussi (une
-   correction n'est jamais lue avant ce qu'elle corrige). Ce que ses appels ont déjà enregistré
-   reste enregistré : relu, l'e-mail redonne ces séances, que Claude remplace par leur
-   identifiant. Un e-mail qui échoue toujours bloque ainsi la file jusqu'à sortir de la
+   réponse coupée ou hors du schéma, plus de 5 minutes ou plus de 20 appels au modèle pour
+   l'e-mail), l'e-mail reste en attente et sera relu à la passe suivante ; les e-mails suivants
+   attendent aussi (une correction n'est jamais lue avant ce qu'elle corrige). La lecture est
+   **tout ou rien** : ce que ses appels ont fait est défait (les séances reprennent leur état
+   d'avant l'e-mail et, à la fin de la passe, Tempo retire ce qui vient d'être créé et retrouve
+   ce qui a été modifié ou supprimé), car relu, l'e-mail redonne ses séances et Claude ne
+   connaît pas les identifiants tirés au hasard pendant la lecture ratée. Seul un arrêt brutal
+   du service pendant une lecture (par exemple au-delà du délai d'arrêt de Docker) garde ce
+   qui a été fait : relu, l'e-mail peut doubler ces séances (à supprimer avec
+   `delete_session`). Un e-mail qui échoue toujours bloque ainsi la file jusqu'à sortir de la
    fenêtre de 14 jours (chaque nouvel essai est facturé quand l'API répond) ; les suivants
    sont alors lus.
 5. **Envoi à Tempo** (`POST /v1/operations/create_event` et `delete_event`, jeton d'API),
@@ -114,13 +119,19 @@ crée par `save_session`, jamais dans Tempo directement.
 - `delete_session` : supprime la séance `id` et la retire du planning tout de suite (`tempo` :
   `deleted`, `kept` si l'utilisateur l'a modifiée dans Tempo, qui la garde et le prévient).
 - `check_mail` : une passe tout de suite, la même que toutes les 30 minutes (jamais deux à la
-  fois) ; le résultat donne le nombre de nouveaux e-mails lus et les séances.
+  fois) ; le résultat donne le nombre de nouveaux e-mails lus et les séances. Claude lit
+  chaque nouvel e-mail (jusqu'à 5 minutes par e-mail) : l'appel de Lia (120 s par défaut)
+  peut expirer avant la fin de la passe, qui continue ; `coach_sessions` en donne ensuite le
+  résultat.
 
 Le `_meta` `lia/changed` d'un résultat dit si l'appel a changé quelque chose : pour
 `save_session` et `delete_session`, la séance, même refusée par Tempo ou en attente de Tempo
 injoignable (si Claude échoue ensuite, Lia ne dit donc pas « Rien n'a été modifié ;
 réessayez » : réessayer l'enregistrerait deux fois) ; pour `check_mail`, ce que Tempo a reçu.
-Une modification et une passe ne se font jamais en même temps. Sans aucun de ces secrets, `/mcp` refuse tout ;
+Une modification et une passe ne se font jamais en même temps : une modification attend la
+fin de la passe, jusqu'à 5 minutes par nouvel e-mail (N e-mails : N × 5 minutes au plus) ;
+l'appel de Lia peut expirer avant, et la modification se fait ensuite (`coach_sessions` le
+montre). Sans aucun de ces secrets, `/mcp` refuse tout ;
 un jeton inconnu reçoit 401.
 
 ### Séance structurée

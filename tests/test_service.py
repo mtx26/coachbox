@@ -257,6 +257,14 @@ def test_a_session_without_a_clear_day_is_a_problem(box: Box) -> None:
     assert box.notified == list(expected.values())
 
 
+def in_tempo(box: Box) -> set[str]:
+    """The external ids Tempo has, from the calls it received."""
+    have: set[str] = set()
+    for name, body in box.api.calls:
+        (have.add if name == "create_event" else have.discard)(body["external_id"])
+    return have
+
+
 @pytest.mark.parametrize(
     ("unusable", "reason"),
     [
@@ -265,38 +273,74 @@ def test_a_session_without_a_clear_day_is_a_problem(box: Box) -> None:
         (message({"type": "text", "text": "Fini."}), "réponse hors du schéma"),
     ],
 )
-def test_without_a_usable_answer_the_e_mail_waits_and_nothing_is_lost(
+def test_without_a_usable_answer_the_e_mail_is_undone_and_waits(
     box: Box, unusable: httpx2.Response, reason: str
 ) -> None:
+    """All or nothing: read again, the e-mail gives its sessions again without their new ids
+    (they were random), so what its failed reading did must not stay."""
     box.receive("m1", calls(saving(session("Footing", "2026-11-24"))), unusable, subject="S48")
     box.receive("m2")
     first = box.run()
-    footing = box.ids()["Footing"]
-    assert first == [("create_event", element(footing, "Footing", "2026-11-24"))]  # kept
-    assert State.load(box.path).read == [] and len(box.claude.asked) == 2  # m2 waits for m1
+    ((created, body), removed) = first  # sent at once by the tool, then withdrawn
+    assert (created, body["title"]) == ("create_event", "Footing")
+    assert removed == ("delete_event", {"source": "coach", "external_id": body["external_id"]})
+    state = State.load(box.path)
+    assert (state.read, state.sessions, state.sent) == ([], {}, {})
+    assert len(box.claude.asked) == 2  # m2 waits for m1
     assert problems(box) == {
         "m1": "E-mail du coach du 20/11 « S48 » : Claude n'a pas pu le lire. Il sera relu à la "
         "prochaine passe (tant qu'il a moins de 14 jours) ; les e-mails suivants attendent."
     }
     assert box.failure == f"Claude n'a pas pu lire un e-mail du coach : {reason}."
-    box.claude.answers += [  # read again: the session already saved is saved again by its id
+    box.claude.answers += [  # read again from the start: nothing known, nothing given an id
         calls(call("coach_sessions")),
-        calls(
-            saving(session("Footing", "2026-11-24"), footing),
-            saving(session("Sortie", "2026-11-26")),
-        ),
+        calls(saving(session("Footing", "2026-11-24")), saving(session("Sortie", "2026-11-26"))),
         report(),
         calls(saving(session("Côtes", "2026-11-27"))),
         report(),
     ]
-    second = box.run()
-    assert [(name, body["title"]) for name, body in second] == [
-        ("create_event", "Sortie"),
-        ("create_event", "Côtes"),
+    box.run()
+    assert json.loads(results(box, 3)[0]["content"][0]["text"]) == {"sessions": []}
+    state = State.load(box.path)
+    assert (state.read, state.problems) == (["m1", "m2"], {})
+    assert sorted(s.title for s in state.sessions.values()) == ["Côtes", "Footing", "Sortie"]
+    assert in_tempo(box) == set(state.sessions)  # each session once
+    assert box.failure is None
+
+
+def test_a_failed_reading_gives_tempo_back_what_it_changed_or_deleted(box: Box) -> None:
+    box.receive(
+        "m1",
+        calls(
+            saving(session("Footing", "2026-11-24", duration_minutes=45)),
+            saving(session("Fractionné", "2026-11-26", duration_minutes=60)),
+        ),
+        report(),
+    )
+    box.run()
+    before = State.load(box.path)
+    footing, intervals = box.ids()["Footing"], box.ids()["Fractionné"]
+    box.receive(
+        "m2",
+        calls(
+            saving(session("Footing", "2026-11-24", duration_minutes=90), footing),
+            call("delete_session", id=intervals),
+        ),
+        error(529, "overloaded_error"),
+    )
+    assert box.run() == [
+        ("create_event", element(footing, "Footing", "2026-11-24", duration_minutes=90)),
+        ("delete_event", {"source": "coach", "external_id": intervals}),
+        # Given back at the end of the pass.
+        ("create_event", element(footing, "Footing", "2026-11-24", duration_minutes=45)),
+        (
+            "create_event",
+            element(intervals, "Fractionné", "2026-11-26", duration_minutes=60, after=[footing]),
+        ),
     ]
     state = State.load(box.path)
-    assert (state.read, len(state.sessions), state.problems) == (["m1", "m2"], 3, {})
-    assert box.failure is None
+    assert (state.sessions, state.sent) == (before.sessions, before.sent)
+    assert in_tempo(box) == {footing, intervals}
 
 
 def test_without_tempo_the_sessions_wait_and_claude_is_not_asked_again(box: Box) -> None:

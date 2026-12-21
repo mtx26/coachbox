@@ -4,7 +4,8 @@ a session saved or deleted in conversation (the same tools), sent to Tempo at on
 
 The state (a JSON file in the service's volume) keeps:
 - ``read``: the e-mails Claude has read (its final answer valid); the others are read again at
-  the next pass, in arrival order (a correction is never read before what it corrects);
+  the next pass, in arrival order (a correction is never read before what it corrects), what
+  their reading changed undone;
 - ``sessions``: the structured sessions (``coachbox.session``), by external id: those the
   coach's e-mails now describe and those saved in conversation (a generated id; coachbox 0.5
   gave ``<Message-ID>#<number in the e-mail>``); a correction keeps the id, a cancellation
@@ -278,6 +279,10 @@ def run_once(
         except ClaudeUnavailableError as exc:
             logger.warning("Claude: %s: the e-mail waits for the next pass", exc)
             state = _told_by_notification(before, path)
+            # All or nothing: read again, the e-mail gives its sessions again, and Claude cannot
+            # know the random ids its calls gave them. The delivery at the end of the pass
+            # takes back from Tempo what they sent.
+            state.sessions = before.sessions
             state.problems[mail.id] = (
                 f"{_mail(mail)} : Claude n'a pas pu le lire. Il sera relu à la prochaine passe "
                 "(tant qu'il a moins de 14 jours) ; les e-mails suivants attendent."
