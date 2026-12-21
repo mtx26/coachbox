@@ -1,7 +1,8 @@
 """coachbox process: one pass every 30 minutes until SIGTERM (``python -m coachbox``), and the
 HTTP server on port 8000 (``coachbox.server``): ``/health``, and the MCP server for each client
 with its own token (Lia, claude.ai through the MCP gate), whose changes run one at a time with
-the passes. The problems are notified through Home Assistant when it is configured.
+the passes. In a pass, Claude reads each new e-mail with the same tools, from a server of its
+own in process. The problems are notified through Home Assistant when it is configured.
 
 Configuration: environment variables ``COACHBOX_*`` and Docker secrets mounted in
 ``/run/secrets`` (file ``coachbox_<field>``), README « Configuration ».
@@ -19,10 +20,11 @@ from zoneinfo import ZoneInfo
 
 import httpx2
 import uvicorn
+from anthropic import AsyncAnthropic
 from pydantic import AwareDatetime, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from coachbox.gemini import Gemini, client
+from coachbox.claude import Claude
 from coachbox.mail import Mailbox
 from coachbox.notify import Notifier
 from coachbox.server import Health, app, build
@@ -55,11 +57,10 @@ class Settings(BaseSettings):
     """Tempo's API, e.g. ``http://api:8000``."""
     tempo_token: SecretStr
     """Docker secret ``coachbox_tempo_token``: Tempo's API token."""
-    vertex_project_id: str
-    vertex_region: str = "global"
-    gcp_credentials_file: Path = SECRETS_DIR / "coachbox_gcp_credentials"
-    """Service-account JSON key with the Vertex AI User role (Docker secret)."""
-    gemini_model: str = "gemini-3.5-flash-lite"
+    anthropic_api_key: SecretStr
+    """Docker secret ``coachbox_anthropic_api_key``: the key of the Claude API, Lia's (its secret
+    ``lia_anthropic_api_key``)."""
+    claude_model: str = "claude-sonnet-5-5"
     timezone: str = "Europe/Brussels"
     """Tempo's timezone: the day that is « today » (past sessions are not sent) and the day of
     an e-mail."""
@@ -107,10 +108,6 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
         mailbox=settings.imap_mailbox,
         cutoff=settings.since,
     )
-    gemini = Gemini(
-        client(settings.vertex_project_id, settings.vertex_region, settings.gcp_credentials_file),
-        settings.gemini_model,
-    )
     stop = threading.Event()
     # Also with the server: uvicorn calls these handlers back when it stops on a signal.
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
@@ -135,22 +132,33 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
                 )
             )
 
+        def write_now(work: Callable[[Tempo, date], Outcome]) -> Outcome:
+            return work(Tempo(http), datetime.now(tz).date())
+
+        def write(work: Callable[[Tempo, date], Outcome]) -> Outcome:
+            with lock:
+                return write_now(work)
+
+        key = settings.anthropic_api_key.get_secret_value().strip()
+        # The pass's own tools change at once: the pass already holds the lock.
+        claude = Claude(
+            lambda: AsyncAnthropic(api_key=key),
+            settings.claude_model,
+            build(settings.state_file, write_now),
+        )
+
         def run_pass() -> None:
             with lock:
                 today = datetime.now(tz).date()
                 try:
                     health.failure = run_once(
-                        mailbox, gemini, Tempo(http), settings.state_file, today, notify
+                        mailbox, claude, Tempo(http), settings.state_file, today, notify
                     )
                 except Exception as exc:
                     health.failure = f"La passe a échoué ({type(exc).__name__})."
                     raise
                 finally:
                     health.finished = datetime.now(UTC)
-
-        def write(work: Callable[[Tempo, date], Outcome]) -> Outcome:
-            with lock:
-                return work(Tempo(http), datetime.now(tz).date())
 
         def loop() -> None:
             while not stop.is_set():
@@ -162,7 +170,7 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
 
         clients = {"lia": secret(settings.lia_token), "claude": secret(settings.claude_token)}
         tokens = {name: token for name, token in clients.items() if token}
-        server = app(build(settings.state_file, run_pass, write), tokens, health, INTERVAL)
+        server = app(build(settings.state_file, write, run_pass), tokens, health, INTERVAL)
         passes = threading.Thread(target=loop, name="passes")
         passes.start()
         try:  # uvicorn stops on SIGTERM, then the loop ends its pass

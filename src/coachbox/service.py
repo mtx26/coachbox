@@ -1,15 +1,17 @@
-"""One pass: the new e-mails read by Gemini, then Tempo brought up to date; and a session saved
-or deleted in conversation (MCP tools), sent to Tempo at once.
+"""One pass: the new e-mails read by Claude, which saves or deletes their sessions with the MCP
+tools (each change sent to Tempo at once), then Tempo brought up to date with what waits; and
+a session saved or deleted in conversation (the same tools), sent to Tempo at once.
 
 The state (a JSON file in the service's volume) keeps:
-- ``read``: the e-mails Gemini has read (a valid answer); the others are read again at the next
-  pass, in arrival order (a correction is never read before what it corrects);
+- ``read``: the e-mails Claude has read (its final answer valid); the others are read again at
+  the next pass, in arrival order (a correction is never read before what it corrects);
 - ``sessions``: the structured sessions (``coachbox.session``), by external id: those the
-  coach's e-mails now describe (``<Message-ID>#<number in the e-mail>``; a correction keeps the
-  id, a cancellation removes it) and those saved in conversation (a generated id);
+  coach's e-mails now describe and those saved in conversation (a generated id; coachbox 0.5
+  gave ``<Message-ID>#<number in the e-mail>``); a correction keeps the id, a cancellation
+  removes it;
 - ``sent``: per external id, the last element sent to Tempo and whether Tempo has it;
 - ``problems``: what the coach sent that did not reach the planning, in French for the user
-  (each one notified once, ``notified``): an e-mail Gemini could not read (until it is read),
+  (each one notified once, ``notified``): an e-mail Claude could not read (until it is read),
   a session without a clear day or week, a session Tempo refused (until it accepts it or the
   session is removed) or refused to remove.
 
@@ -31,8 +33,8 @@ from typing import Any, Protocol
 from pydantic import BaseModel, Field, field_validator
 
 from coachbox import coach
-from coachbox.coach import Reading
-from coachbox.gemini import Gemini, GeminiUnavailableError
+from coachbox.claude import Claude, ClaudeUnavailableError
+from coachbox.coach import Report
 from coachbox.mail import Mail
 from coachbox.session import Session
 from coachbox.tempo import RefusedError, Tempo, TempoUnavailableError
@@ -100,40 +102,6 @@ def past(session: Session, today: date) -> bool:
     if session.day is not None:
         return session.day < today
     return session.week is None or coach.monday(session.week) + timedelta(days=7) <= today
-
-
-def read(state: State, mail: Mail, gemini: Gemini) -> None:
-    """Apply the coach's ``mail`` to ``state.sessions`` (raises ``GeminiUnavailableError``
-    without changing anything)."""
-    start = coach.monday(mail.sent)
-    known = {
-        ref: s
-        for ref, s in state.sessions.items()
-        if (when := s.day or s.week) is not None and when >= start
-    }
-    reading = gemini.read(Reading, coach.INSTRUCTION, coach.prompt(mail, known), known)
-    for ref in reading.cancelled:
-        state.sessions.pop(ref, None)
-    for number, session in enumerate(reading.sessions, start=1):
-        if session.day is None and (session.week is None or session.kind == "race"):
-            logger.warning("coach session without a clear day (or week), not sent: %s", mail.id)
-            missing = "pas de jour clair" if session.kind == "race" else "ni jour ni semaine claire"
-            state.problems[f"{mail.id}#{number}"] = (
-                f"{_mail(mail)} : la séance « {session.title} » n'a {missing} ; elle n'est pas "
-                "envoyée au planning."
-            )
-            continue
-        state.sessions[session.replaces or f"{mail.id}#{number}"] = Session.model_validate(
-            session.model_dump(exclude={"replaces"}) | {"blocks": []}
-        )
-    state.read.append(mail.id)
-    state.problems.pop(mail.id, None)
-    logger.info(
-        "coach e-mail read: %s (%d session(s), %d cancelled)",
-        mail.id,
-        len(reading.sessions),
-        len(reading.cancelled),
-    )
 
 
 def deliver(state: State, tempo: Tempo, today: date, save: Callable[[], None]) -> dict[str, str]:
@@ -290,32 +258,48 @@ def notify_problems(state: State, notify: Callable[[str], None]) -> None:
 
 def run_once(
     mailbox: Mailbox,
-    gemini: Gemini,
+    claude: Claude,
     tempo: Tempo,
     path: Path,
     today: date,
     notify: Callable[[str], None] | None = None,
 ) -> str | None:
-    """Read the new e-mails (stopping at the first Gemini failure), update Tempo, then notify
-    the new problems with ``notify`` (if given). Returns what kept the pass from going through
-    (in French, for ``/health``), None when nothing did; a mailbox failure raises."""
+    """Read the new e-mails with Claude, whose tools write the state and Tempo (stopping at the
+    first e-mail it could not read), bring Tempo up to date with what waits, then notify the
+    new problems with ``notify`` (if given). Returns what kept the pass from going through (in
+    French, for ``/health``), None when nothing did; a mailbox failure raises."""
     failures: list[str] = []
-    state = State.load(path)
     for mail in mailbox.fetch(today - LOOKBACK, today):
-        if mail.id in state.read:
+        before = State.load(path)
+        if mail.id in before.read:
             continue
         try:
-            read(state, mail, gemini)
-        except GeminiUnavailableError as exc:
-            logger.warning("%s: the e-mail waits for the next pass", exc)
+            report = claude.read(Report, coach.INSTRUCTION, coach.prompt(mail))
+        except ClaudeUnavailableError as exc:
+            logger.warning("Claude: %s: the e-mail waits for the next pass", exc)
+            state = _told_by_notification(before, path)
             state.problems[mail.id] = (
-                f"{_mail(mail)} : Gemini n'a pas pu le lire. Il sera relu à la prochaine passe "
+                f"{_mail(mail)} : Claude n'a pas pu le lire. Il sera relu à la prochaine passe "
                 "(tant qu'il a moins de 14 jours) ; les e-mails suivants attendent."
             )
-            failures.append("Gemini n'a pas pu lire un e-mail du coach.")
             state.save(path)
+            failures.append(f"Claude n'a pas pu lire un e-mail du coach : {exc}.")
             break
+        state = _told_by_notification(before, path)
+        for number, title in enumerate(report.unclear, start=1):
+            state.problems[f"{mail.id}#{number}"] = (
+                f"{_mail(mail)} : la séance « {title} » n'a pas de jour clair ; elle n'est pas "
+                "envoyée au planning."
+            )
+        state.read.append(mail.id)
+        state.problems.pop(mail.id, None)
         state.save(path)
+        logger.info(
+            "coach e-mail read: %s (%d session(s) without a clear day)",
+            mail.id,
+            len(report.unclear),
+        )
+    state = State.load(path)
     try:
         deliver(state, tempo, today, lambda: state.save(path))
     except TempoUnavailableError as exc:
@@ -325,3 +309,16 @@ def run_once(
         notify_problems(state, notify)
         state.save(path)
     return " ".join(failures) or None
+
+
+def _told_by_notification(before: State, path: Path) -> State:
+    """The state as Claude's calls left it, except that what they met is not taken as told:
+    Claude is not the user, who learns of it by a notification (a conversation marks it
+    notified)."""
+    state = State.load(path)
+    state.notified = {
+        ref: message
+        for ref, message in state.notified.items()
+        if before.notified.get(ref) == message
+    }
+    return state

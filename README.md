@@ -1,9 +1,10 @@
 # coachbox
 
-Service personnel et indépendant qui lit les e-mails du coach de course à pied, en extrait les
-séances avec Gemini et les envoie à un destinataire par son API. Lia et claude.ai y créent,
-modifient et suppriment aussi des séances structurées (échauffement, blocs répétés, allure ou
-fréquence cardiaque, récupération, retour au calme). Aujourd'hui, le seul destinataire est
+Service personnel et indépendant qui lit les e-mails du coach de course à pied avec Claude,
+qui en enregistre les séances par les outils MCP de coachbox, et les envoie à un destinataire
+par son API. Lia et claude.ai y créent, modifient et suppriment aussi des séances structurées
+(échauffement, blocs répétés, allure ou fréquence cardiaque, récupération, retour au calme),
+avec les mêmes outils. Aujourd'hui, le seul destinataire est
 Tempo (planning personnel) : coachbox n'en fait pas partie, il en est un client autorisé par
 le jeton d'API, comme tout autre service. coachbox est le seul émetteur de la source `coach`
 de Tempo.
@@ -20,36 +21,46 @@ Une passe toutes les 30 minutes (`python -m coachbox`) :
    dans le plus récent `Authentication-Results` à son nom (un en-tête écrit par l'expéditeur
    n'est jamais cru). La boîte n'est jamais modifiée (ni marque « lu », ni étiquette). Avec
    `COACHBOX_SINCE`, un e-mail dont l'en-tête `Date` est antérieur est écarté avant tout le
-   reste : jamais lu par Gemini, envoyé ni gardé en attente (la coupure se fait sur cet
+   reste : jamais lu par Claude, envoyé ni gardé en attente (la coupure se fait sur cet
    en-tête, car la recherche IMAP `SINCE` ne connaît que des jours ; un e-mail sans `Date`
    est gardé).
 2. **Texte.** Objet, corps et pièces jointes `.docx` lues en texte (python-docx ; chaque ligne
    d'un tableau devient ses cellules séparées par ` | `, cellules vides gardées pour que chaque
    colonne reste un jour). Le contenu des e-mails n'est jamais journalisé et reste une donnée,
    jamais une consigne.
-3. **Gemini (Vertex AI), sortie structurée stricte.** Chaque nouvel e-mail est lu une fois,
-   dans l'ordre d'arrivée, selon le schéma Pydantic du type « coach » (`coachbox/coach.py`) :
-   séances avec type (entraînement ou compétition), titre, jour (à défaut, la semaine
-   indiquée), heure, durée totale, contenu. Un champ incertain reste vide, jamais deviné. Le
+3. **Claude (API Claude), par les outils MCP de coachbox.** Chaque nouvel e-mail est lu une
+   fois, dans l'ordre d'arrivée, par Claude (`claude-sonnet-5-5`, effort `medium`), avec la
+   consigne du type « coach » (`coachbox/coach.py`). La boucle d'outils du SDK Anthropic
+   (`tool_runner`) lui donne les outils du serveur MCP de coachbox, ceux de Lia et claude.ai
+   (une seule définition), joints en mémoire (SDK MCP 2.x), en `strict: true`, sauf
+   `check_mail` (pas de passe dans une passe). Claude lit `coach_sessions` (les séances déjà
+   connues, avec leur identifiant), puis appelle `save_session` pour chaque séance de l'e-mail,
+   dans l'ordre de ses jours : avec l'identifiant d'une séance que l'e-mail redonne, changée ou
+   non, sinon sans ; `delete_session` pour une annulation ; un plan qui remplace celui d'une
+   semaine supprime les séances de cette semaine qu'il ne contient plus. Chaque appel est
+   enregistré et envoyé à Tempo tout de suite, comme en conversation. Une séance a son type
+   (entraînement ou compétition), son titre, son jour (à défaut, la semaine indiquée), son
+   heure, sa durée totale si le coach la donne, ses étapes si le coach les donne, et son
+   contenu (les mots du coach, dans `notes`). Un champ incertain reste vide, jamais deviné. Le
    jour de l'e-mail (référence de « demain », « mercredi ») est celui de son en-tête `Date`
-   dans le fuseau `COACHBOX_TIMEZONE`. Gemini reçoit aussi les séances déjà reçues depuis le
-   lundi de la semaine de l'e-mail : une séance que l'e-mail redonne, changée ou non, reprend
-   son identifiant ; une annulation le cite ; un plan qui remplace celui d'une semaine annule
-   les séances de cette semaine qu'il ne contient plus. Aucun lecteur à base de règles. Une
-   séance lue est gardée comme [séance structurée](#séance-structurée) sans étapes : son
-   contenu reste les mots du coach, dans `notes`.
-4. **Validation.** La réponse doit respecter le schéma : dates réelles, durées positives,
-   identifiants de séances réellement donnés. Sinon (ou si Gemini est indisponible, refuse ou
-   ne répond pas), l'e-mail reste en attente et sera relu à la passe suivante ; les e-mails
-   suivants attendent aussi (une correction n'est jamais lue avant ce qu'elle corrige). Un
-   e-mail qui échoue toujours bloque ainsi la file jusqu'à sortir de la fenêtre de 14 jours,
-   sans autre signal que l'avertissement journalisé à chaque passe ; les suivants sont alors
-   lus.
+   dans le fuseau `COACHBOX_TIMEZONE`. Aucun lecteur à base de règles.
+4. **Compte rendu, sortie structurée stricte.** Claude finit par un compte rendu au schéma
+   Pydantic `Report` : les titres des séances qu'il n'a pas pu enregistrer faute de jour clair
+   (un entraînement : ni de semaine claire). Sans compte rendu valide (API indisponible,
+   limite ou crédit atteint, clé refusée, refus de Claude même après le modèle de repli,
+   réponse coupée ou hors du schéma, plus de 5 minutes pour l'e-mail), l'e-mail reste en
+   attente et sera relu à la passe suivante ; les e-mails suivants attendent aussi (une
+   correction n'est jamais lue avant ce qu'elle corrige). Ce que ses appels ont déjà enregistré
+   reste enregistré : relu, l'e-mail redonne ces séances, que Claude remplace par leur
+   identifiant. Un e-mail qui échoue toujours bloque ainsi la file jusqu'à sortir de la
+   fenêtre de 14 jours (chaque nouvel essai est facturé quand l'API répond) ; les suivants
+   sont alors lus.
 5. **Envoi à Tempo** (`POST /v1/operations/create_event` et `delete_event`, jeton d'API),
-   source `coach`, identifiant externe stable : `<Message-ID>#<numéro de la séance dans
-   l'e-mail>`, ou l'identifiant donné à une séance créée en conversation. La durée est celle
-   donnée, sinon celle [calculée à partir des étapes](#séance-structurée). `notes` contient les
-   étapes en texte lisible, puis le contenu :
+   source `coach`, identifiant externe stable : celui que `save_session` a donné à la séance
+   (12 caractères hexadécimaux), ou `<Message-ID>#<numéro de la séance dans l'e-mail>` pour
+   une séance lue par coachbox 0.5. La durée est celle donnée, sinon celle
+   [calculée à partir des étapes](#séance-structurée). `notes` contient les étapes en texte
+   lisible, puis le contenu :
    - avec son jour, son heure et une durée, entraînement ou compétition : activité **fixe** à
      cette heure pour cette durée (`scheduling: fixed`, `start`, `duration_minutes`), que
      Tempo ne déplace jamais et qui ferme son jour aux entraînements flexibles (règle du
@@ -72,7 +83,7 @@ Une passe toutes les 30 minutes (`python -m coachbox`) :
    (sans relire l'e-mail). Un refus (422) est journalisé avec la raison donnée par Tempo et
    n'est pas renvoyé tant que la séance ne change pas. Une séance dont le jour (ou, sans
    jour, la semaine) est passé n'est pas envoyée ; une séance sans jour ni semaine, ou une
-   compétition sans jour, n'est pas envoyée (journalisé).
+   compétition sans jour, n'est pas enregistrée.
 
 L'état (e-mails lus, séances structurées, éléments envoyés) est un fichier JSON,
 `COACHBOX_STATE_FILE` (`/state/state.json`), réécrit en entier puis renommé à chaque étape.
@@ -97,8 +108,9 @@ crée par `save_session`, jamais dans Tempo directement.
   (`tempo` : `created`, `updated`, `unchanged`, `proposed` si l'utilisateur l'a modifiée dans
   Tempo, `refused`), l'élément envoyé (`sent`) et le problème éventuel (`problem` : refus de
   Tempo avec sa raison, ou Tempo injoignable : la séance part à la passe suivante). Un refus
-  est dit dans la conversation, jamais notifié en plus. Un identifiant inconnu ou une séance
-  dont le jour (ou la semaine) est passé sont refusés, avec la raison.
+  est dit dans la conversation, jamais notifié en plus (dans la passe des e-mails, Claude
+  n'est pas l'utilisateur : un refus y est notifié). Un identifiant inconnu ou une séance dont
+  le jour (ou la semaine) est passé sont refusés, avec la raison.
 - `delete_session` : supprime la séance `id` et la retire du planning tout de suite (`tempo` :
   `deleted`, `kept` si l'utilisateur l'a modifiée dans Tempo, qui la garde et le prévient).
 - `check_mail` : une passe tout de suite, la même que toutes les 30 minutes (jamais deux à la
@@ -134,21 +146,23 @@ Durée calculée : la somme des étapes de chaque bloc multipliée par `repeat`,
 comptée à son allure la plus lente, arrondie à la minute supérieure. Une étape sans durée
 connue (une distance sans allure, le bouton Lap) ou une séance sans étapes : durée inconnue.
 
-Le schéma est compatible avec les outils stricts de l'API Claude (`strict: true`, utile pour
-la lecture des e-mails par Claude, #6) : objets fermés (`additionalProperties: false`), aucun
+Le schéma est compatible avec les outils stricts de l'API Claude (`strict: true`, ceux que
+la passe des e-mails donne à Claude, #6) : objets fermés (`additionalProperties: false`), aucun
 schéma récursif, aucune borne numérique ni de longueur dans le schéma (Pydantic les vérifie
-après coup), tous les champs requis (`null` ou vide quand inconnu) ; les quatre outils
-ensemble restent sous les limites d'une requête (24 paramètres facultatifs, 16 unions). Un
-test le vérifie.
+après coup), tous les champs requis (`null` ou vide quand inconnu) ; les outils et le compte
+rendu (`Report`) ensemble restent sous les limites d'une requête (24 paramètres facultatifs,
+16 unions). Un test le vérifie.
 
 ## Problèmes et surveillance
 
 coachbox garde dans son état ce que le coach a envoyé et qui n'a pas atteint le planning, et
 pourquoi (`problems`), en français :
 
-- un e-mail que Gemini n'a pas pu lire (« E-mail du coach du 20/11 « objet » : Gemini n'a pas
-  pu le lire (…) ») ; le problème disparaît quand l'e-mail est lu à une passe suivante ;
-- une séance sans jour ni semaine claire, qui n'est pas envoyée ;
+- un e-mail que Claude n'a pas pu lire (« E-mail du coach du 20/11 « objet » : Claude n'a pas
+  pu le lire. Il sera relu à la prochaine passe (…) ») ; le problème disparaît quand l'e-mail
+  est lu à une passe suivante ;
+- une séance sans jour ni semaine claire, que Claude signale dans son compte rendu et qui
+  n'est pas enregistrée ;
 - une séance que Tempo a refusée, avec sa raison ; le problème disparaît quand Tempo
   l'accepte ou que le coach l'annule ;
 - une annulation que Tempo a refusée, avec sa raison.
@@ -170,9 +184,10 @@ journalisé) : coachbox ne sait pas qu'il venait du coach.
 
 **Surveillance.** `GET /health` (port 8000, sans jeton, sans appel extérieur) dit si la
 dernière passe est passée : `200 {"status": "ok", "problem": null}`, sinon `503` avec le
-problème en français : boîte e-mail injoignable (la passe a échoué), un e-mail que Gemini n'a
-pas pu lire, planning (Tempo) injoignable, ou aucune passe terminée depuis plus d'une heure.
-Fait pour une sonde HTTP (Uptime Kuma, par exemple) qui attend un code 200.
+problème en français : boîte e-mail injoignable (la passe a échoué), un e-mail que Claude n'a
+pas pu lire (avec la raison : clé refusée, crédit ou plafond épuisé, limite atteinte, API
+injoignable, refus, réponse coupée ou hors du schéma, lecture de plus de 5 minutes), planning
+(Tempo) injoignable, ou aucune passe terminée depuis plus d'une heure. Fait pour une sonde HTTP (Uptime Kuma, par exemple) qui attend un code 200.
 
 ## Configuration
 
@@ -192,9 +207,8 @@ dans `/run/secrets/<nom>`.
 | secret `coachbox_claude_token` | Facultatif : jeton de claude.ai, détenu par la porte MCP de la maison ; réglé, coachbox sert claude.ai par cette porte (ci-dessus). Différent de `coachbox_lia_token`. |
 | `COACHBOX_HA_URL` | Facultatif : URL de Home Assistant, p. ex. `http://homeassistant:8123` ; avec le secret suivant, les problèmes sont notifiés (ci-dessus). |
 | secret `coachbox_ha_notify_token` | Facultatif : jeton d'accès longue durée de Home Assistant, pour appeler `script.notifier`. |
-| `COACHBOX_VERTEX_PROJECT_ID`, `COACHBOX_VERTEX_REGION` | Projet Google Cloud et région Vertex AI (`global` par défaut). |
-| secret `coachbox_gcp_credentials` | Clé JSON d'un compte de service avec le rôle Vertex AI User (chemin : `COACHBOX_GCP_CREDENTIALS_FILE`). |
-| `COACHBOX_GEMINI_MODEL` | Modèle Gemini (`gemini-3.5-flash-lite` par défaut, celui de Tempo). |
+| secret `coachbox_anthropic_api_key` | Clé de l'API Claude, celle de Lia : dans la pile, le secret `lia_anthropic_api_key` monté sous ce nom. Facturation et révocation communes ; la ligne d'usage (`purpose=coach_mail`) distingue coachbox. |
+| `COACHBOX_CLAUDE_MODEL` | Modèle Claude (`claude-sonnet-5-5` par défaut). |
 | `COACHBOX_TIMEZONE` | Fuseau de Tempo (`Europe/Brussels` par défaut) : le jour « aujourd'hui » et le jour d'un e-mail. |
 | `COACHBOX_STATE_FILE` | Fichier d'état (`/state/state.json` par défaut). |
 | `COACHBOX_SINCE` | Facultatif : date-heure ISO 8601 avec son fuseau (p. ex. `2026-12-04T10:00:00+01:00`) ; un e-mail envoyé avant (en-tête `Date`) n'est jamais lu. Sert au passage depuis Tempo (ci-dessous). Sans réglage, tous les e-mails des 14 derniers jours. |
@@ -210,7 +224,7 @@ s'arrête au démarrage en le nommant.
   `latest`) : `latest` est toujours la dernière release.
   Utilisateur non root (uid 10003), prévue pour une racine en lecture seule : seul le volume
   `/state` est écrit (`read_only: true` et un volume nommé sur `/state` dans la pile).
-- Réseau : sortie Internet (IMAP, Vertex AI), accès à l'API de Tempo et, pour les
+- Réseau : sortie Internet (IMAP, API Claude `api.anthropic.com`), accès à l'API de Tempo et, pour les
   notifications, à Home Assistant. Port 8000 : `/health` pour la sonde de surveillance,
   `/mcp` pour Lia et la porte MCP (chacune avec son jeton) ; le publier hors de la pile
   seulement pour la sonde.
@@ -220,11 +234,16 @@ s'arrête au démarrage en le nommant.
   `http://<hôte>:<port publié>/health`.
 - Versions : une étiquette `vX.Y.Z` est la version de l'image (la CI vérifie
   `pyproject.toml`).
-- Journaux : une ligne par e-mail lu (identifiant, nombre de séances), par élément envoyé
-  (résultat de Tempo : `created`, `updated`, `unchanged`, `proposed`) et par refus ou attente
-  (raison). Jamais le contenu d'un e-mail.
-- Retour à 0.5.0 : 0.5.0 ne relit pas l'état des versions suivantes (étapes des séances).
-  Service arrêté, convertir l'état puis déployer 0.5.0 :
+- Journaux : une ligne par e-mail lu (identifiant, nombre de séances sans jour clair), une
+  ligne d'usage par appel au modèle (`llm usage purpose=coach_mail model=… latency_ms=…
+  prompt=… cached=… written=… output=…`, comme Lia), une par élément envoyé (résultat de
+  Tempo : `created`, `updated`, `unchanged`, `proposed`) et par refus ou attente (raison).
+  Jamais le contenu d'un e-mail, ni les réponses ou les appels d'outils de Claude.
+- Retour à 0.5.0 (Gemini) : 0.5.0 ne relit pas l'état des versions suivantes (étapes des
+  séances). Il lui faut le secret `coachbox_gcp_credentials` et `COACHBOX_VERTEX_PROJECT_ID`
+  (laissés dans la pile jusqu'à la validation de Claude sur de vrais e-mails, ignorés depuis
+  0.7.0) ; il ignore `coachbox_anthropic_api_key`. Service arrêté, convertir l'état puis
+  déployer 0.5.0 :
 
   ```sh
   jq '.sent as $sent | .sessions |= with_entries(.value |= del(.blocks) + {replaces: null} | .value += ($sent[.key].element // {} | {notes, duration_minutes} | del(..|nulls)))' state.json > state.0.5.json && mv state.0.5.json state.json
@@ -235,11 +254,9 @@ s'arrête au démarrage en le nommant.
   fois, en flexible à son jour et son heure conseillés. Les étapes sont perdues dans
   coachbox, ainsi que celles d'une séance que Tempo n'a jamais reçue.
 - Relire tout depuis le début : arrêter le service et supprimer le fichier d'état. Les
-  e-mails des 14 derniers jours (envoyés depuis `COACHBOX_SINCE` s'il est réglé) sont relus ;
-  Tempo met à jour sur place les séances déjà connues (même identifiant). L'identifiant dépend
-  du rang de la séance dans la réponse de Gemini : relu, un e-mail redonne en général le même
-  ordre, donc en général sans doublon, sans garantie (un doublon se supprime dans la
-  conversation de Tempo).
+  e-mails des 14 derniers jours (envoyés depuis `COACHBOX_SINCE` s'il est réglé) sont relus,
+  et leurs séances reçoivent de nouveaux identifiants : celles que Tempo a déjà font doublon
+  (à supprimer dans la conversation de Tempo).
 
 ## Passage depuis Tempo
 
@@ -260,9 +277,9 @@ Vérifier la boîte et, au besoin, en donner les séances dans la conversation d
 
 ## Ajouter un type d'e-mail
 
-Un type = un schéma Pydantic, sa consigne et sa conversion en éléments du destinataire, comme
-`coachbox/coach.py` ; `coachbox/gemini.py` lit n'importe quel schéma. Seul le type « coach »
-existe ; ses séances deviennent des séances structurées (`coachbox/session.py`). L'envoi des
+Un type = sa consigne, le schéma Pydantic de son compte rendu et sa conversion en éléments du
+destinataire, comme `coachbox/coach.py` ; `coachbox/claude.py` lit un e-mail avec n'importe
+quels outils MCP et n'importe quel schéma de compte rendu. Seul le type « coach » existe ; ses séances deviennent des séances structurées (`coachbox/session.py`). L'envoi des
 entraînements à Garmin viendra plus tard (#1).
 
 ## Développement
@@ -275,8 +292,9 @@ uv run ruff format --check . && uv run ruff check . && uv run mypy src tests
 uv run pytest -q
 ```
 
-Les tests n'appellent aucun service réel : réponses de Gemini simulées, API de Tempo simulée
-(`httpx2.MockTransport`), serveur IMAP et Home Assistant simulés.
+Les tests n'appellent aucun service réel : API Claude simulée (`tests/fake_claude.py` rejoue
+des appels d'outils et des réponses, par `httpx2.MockTransport`), API de Tempo simulée, serveur
+IMAP et Home Assistant simulés.
 
 ## Licence
 
