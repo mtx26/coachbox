@@ -1,23 +1,25 @@
 """Garmin: a structured session as a Garmin workout (a mapping onto python-garminconnect's
-typed models), the day it is scheduled on, a pass bringing the Garmin calendar up to date
-with a simulated account (created, unchanged, changed, removed, past, Garmin down, login
-needed, no account), the account's login and the login command run by hand."""
+typed models), the day it is scheduled on, and a pass bringing the Garmin calendar up to date
+through Home Assistant's Garmin Connect integration, simulated (created, unchanged, changed,
+removed, past, already gone, Home Assistant down, Garmin failing, integration needing its
+owner, no integration)."""
 
 import logging
 from datetime import date
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any
 
 import pytest
-from fake_garmin import FakeGarmin
-from garminconnect import GarminConnectAuthenticationError
+from fake_ha import FakeHomeAssistant
 
 from coachbox import garmin
-from coachbox.garmin import LOGIN, Account, LoginNeededError, Scheduled, Sync, workout
+from coachbox.garmin import SETUP, Scheduled, Sync, workout
 from coachbox.service import State
 from coachbox.session import Session
 
 TODAY = date(2026, 11, 20)  # a Friday
+WAIT = 42.0
+"""``COACHBOX_GARMIN_TIMEOUT``, in seconds."""
 
 
 def session(title: str = "Fractionné", day: str | None = "2026-11-26", **fields: Any) -> Session:
@@ -236,20 +238,21 @@ def test_garmin_gets_the_session_s_own_day_until_tempo_says_where_it_placed_it()
 
 
 class Pass:
-    """Passes over one state with a simulated Garmin account."""
+    """Passes over one state with a simulated Home Assistant and its Garmin integration."""
 
     def __init__(self, tmp_path: Path) -> None:
-        self.account = FakeGarmin()
-        self.sync = Sync(self.account)
+        self.ha = FakeHomeAssistant()
+        self.sync = Sync(self.ha.client(), timeout=WAIT)
         self.path = tmp_path / "state.json"
         self.state = State()
 
     def run(self, today: date = TODAY) -> list[tuple[Any, ...]]:
         """One pass; the calls Garmin received during it."""
-        before = len(self.account.calls)
+        before = len(self.ha.calls)
         self.sync(self.state, today, lambda: self.state.save(self.path))
-        assert State.load(self.path).garmin == self.state.garmin  # saved as it goes
-        return self.account.calls[before:]
+        saved = State.load(self.path)  # saved as it goes
+        assert (saved.garmin, saved.problems) == (self.state.garmin, self.state.problems)
+        return self.ha.calls[before:]
 
 
 @pytest.fixture
@@ -259,14 +262,14 @@ def passes(tmp_path: Path) -> Pass:
     return passes
 
 
-def test_a_session_becomes_a_workout_scheduled_on_its_day_then_sent_to_the_watch(
-    passes: Pass,
-) -> None:
+def test_a_session_becomes_a_workout_scheduled_on_its_day(passes: Pass) -> None:
+    """No send to the watch: Garmin's calendar sync brings it there."""
     passes.state.sessions = {
         "s1": INTERVALS,
         "s2": session("Footing", day=None, week="2026-11-23"),  # no day yet (Tempo#42)
     }
-    assert passes.run() == [("upload", "Fractionné"), ("schedule", 101, "2026-11-26"), ("send",)]
+    assert passes.run() == [("create", "Fractionné"), ("schedule", 101, "2026-11-26")]
+    assert passes.ha.workouts == {101: workout(INTERVALS).to_dict()}  # the library's JSON
     assert passes.state.garmin == {
         "s1": Scheduled(
             workout_id=101,
@@ -277,228 +280,176 @@ def test_a_session_becomes_a_workout_scheduled_on_its_day_then_sent_to_the_watch
     }
     status = passes.sync.status
     assert status is not None and status.synced is not None and status.error is None
-    assert passes.run() == []  # unchanged: nothing sent, Garmin not even asked
-    assert passes.account.logins == [True]
+    assert passes.run() == []  # unchanged: no service called
+    assert passes.ha.timeouts == {WAIT}  # each service call waits as long as set
 
 
-def test_a_changed_session_updates_its_workout_and_moves_it(passes: Pass) -> None:
+def test_a_changed_session_updates_its_workout_in_place_and_moves_it(passes: Pass) -> None:
     passes.state.sessions = {"s1": INTERVALS}
     passes.run()
     passes.state.sessions["s1"] = INTERVALS.model_copy(update={"title": "Fractionné court"})
-    assert passes.run() == [("update", 101, "Fractionné court"), ("send",)]  # same workout
+    assert passes.run() == [("update", 101, "Fractionné court")]  # same workout, same day
     passes.state.sessions["s1"] = INTERVALS.model_copy(update={"day": date(2026, 11, 27)})
     assert passes.run() == [
         ("update", 101, "Fractionné"),
-        ("reschedule", 102, "2026-11-27"),
-        ("send",),
+        ("unschedule", 102),
+        ("schedule", 101, "2026-11-27"),
     ]
-    assert passes.state.garmin["s1"].day == date(2026, 11, 27)
-    assert passes.state.garmin["s1"].workout == workout(INTERVALS).to_dict()
+    assert passes.state.garmin["s1"] == Scheduled(
+        workout_id=101,
+        workout=workout(INTERVALS).to_dict(),
+        schedule_id=103,
+        day=date(2026, 11, 27),
+    )
+    assert passes.ha.schedules == {103: 101}
 
 
-def test_a_removed_session_is_unscheduled_and_its_workout_deleted(passes: Pass) -> None:
+def test_a_removed_session_has_its_workout_deleted_with_its_calendar_entry(passes: Pass) -> None:
     passes.state.sessions = {"s1": INTERVALS, "s2": session("Footing", "2026-11-24")}
     passes.run()
     del passes.state.sessions["s1"]
     passes.state.sessions["s2"] = session("Footing", day=None, week="2026-11-23")  # no day
     # By the order they were sent in: the Footing first (its day was earlier).
-    assert passes.run() == [
-        ("unschedule", 102),
-        ("delete", 101),
-        ("unschedule", 104),
-        ("delete", 103),
-    ]
-    assert passes.state.garmin == {}
+    assert passes.run() == [("delete", 101), ("delete", 103)]
+    assert passes.state.garmin == {} and passes.ha.workouts == {} and passes.ha.schedules == {}
 
 
 def test_a_past_session_is_not_sent_nor_changed(passes: Pass) -> None:
     passes.state.sessions = {"s0": session("Footing", "2026-11-19"), "s1": INTERVALS}
-    assert passes.run() == [("upload", "Fractionné"), ("schedule", 101, "2026-11-26"), ("send",)]
+    assert passes.run() == [("create", "Fractionné"), ("schedule", 101, "2026-11-26")]
     passes.state.sessions["s1"] = INTERVALS.model_copy(update={"notes": "Sur route."})
     assert passes.run(today=date(2026, 11, 27)) == []  # its day is past: left as it was
-    assert passes.run(today=date(2026, 11, 26)) == [("update", 101, "Fractionné"), ("send",)]
+    assert passes.run(today=date(2026, 11, 26)) == [("update", 101, "Fractionné")]
 
 
-def test_garmin_down_is_said_then_everything_waits_for_the_next_pass(passes: Pass) -> None:
+def test_home_assistant_down_is_said_then_everything_waits_for_the_next_pass(
+    passes: Pass,
+) -> None:
     passes.state.sessions = {"s1": INTERVALS}
-    passes.account.down = True
+    passes.ha.down = True
     assert passes.run() == []
     status = passes.sync.status
     assert status is not None and status.synced is None and status.error_at is not None
     assert status.error == (
-        "Garmin est injoignable (ConnectionError) : nouvel essai à la prochaine passe."
+        "Appel à Home Assistant impossible (ConnectError) : nouvel essai à la prochaine passe."
     )
     assert passes.state.garmin == {} and passes.state.problems == {}  # not notified
-    passes.account.down = False
-    assert passes.run() == [("upload", "Fractionné"), ("schedule", 101, "2026-11-26"), ("send",)]
+    passes.ha.down = False
+    assert passes.run() == [("create", "Fractionné"), ("schedule", 101, "2026-11-26")]
     assert status.synced is not None and status.synced > status.error_at  # the error is past
 
 
-def test_a_failure_half_way_is_never_a_duplicate(passes: Pass) -> None:
+def test_a_failure_half_way_is_never_a_duplicate(
+    passes: Pass, caplog: pytest.LogCaptureFixture
+) -> None:
     passes.state.sessions = {"s1": INTERVALS, "s2": session("Footing", "2026-11-27")}
-    passes.account.failing = {"schedule"}
-    # Nothing new on the calendar: nothing sent to the watch.
-    assert passes.run() == [("upload", "Fractionné"), ("upload", "Footing")]
+    passes.ha.failing = {"schedule_workout"}
+    with caplog.at_level(logging.WARNING):
+        assert passes.run() == [("create", "Fractionné"), ("create", "Footing")]
     status = passes.sync.status
     assert status is not None and status.error == (
-        "Envoi d'une séance à Garmin impossible (ConnectionError) : nouvel essai à la prochaine "
+        "Envoi d'une séance à Garmin impossible (HTTP 500) : nouvel essai à la prochaine "
         "passe ; la séance est dans le journal."
     )
-    assert passes.state.garmin["s1"].schedule_id is None  # the workout is kept, not uploaded again
-    passes.account.failing = set()
-    assert passes.run() == [
-        ("schedule", 101, "2026-11-26"),
-        ("schedule", 102, "2026-11-27"),
-        ("send",),
-    ]
+    assert "Failed to schedule workout: POST failed: 503" in caplog.text  # the log has it
+    assert passes.state.garmin["s1"].schedule_id is None  # the workout is kept, not created again
+    assert passes.state.problems == {}  # Garmin may be back at the next pass: not notified
+    passes.ha.failing = set()
+    assert passes.run() == [("schedule", 101, "2026-11-26"), ("schedule", 102, "2026-11-27")]
 
 
-def test_a_failed_removal_or_send_to_the_watch_is_said_and_the_removal_tried_again(
-    passes: Pass,
-) -> None:
+def test_a_failed_removal_is_said_and_tried_again(passes: Pass) -> None:
     passes.state.sessions = {"s1": INTERVALS}
-    passes.account.failing = {"send"}
     passes.run()
+    del passes.state.sessions["s1"]
+    passes.ha.failing = {"delete_workout"}
+    assert passes.run() == []
     status = passes.sync.status
     assert status is not None and status.error == (
-        "Envoi des entraînements à la montre impossible (ConnectionError) ; ils sont dans le "
-        "calendrier Garmin."
-    )
-    del passes.state.sessions["s1"]
-    passes.account.failing = {"delete"}
-    assert passes.run() == [("unschedule", 102)]
-    assert status.error == (
-        "Retrait d'une séance de Garmin impossible (ConnectionError) : nouvel essai à la "
-        "prochaine passe ; la séance est dans le journal."
+        "Retrait d'une séance de Garmin impossible (HTTP 500) : nouvel essai à la prochaine "
+        "passe ; la séance est dans le journal."
     )
     assert "s1" in passes.state.garmin  # kept until Garmin removes it
-    passes.account.failing = set()
-    assert passes.run() == [("delete", 101)]  # already unscheduled: Garmin's 404 is done
+    passes.ha.failing = set()
+    assert passes.run() == [("delete", 101)]
     assert passes.state.garmin == {}
 
 
-def test_a_login_by_hand_is_asked_once_and_never_tried_alone_again(passes: Pass) -> None:
-    """No one can type an MFA code in a pass, and a refused password must not be tried every
-    30 minutes: while the login is to be done by hand, only the tokens are tried."""
+def test_what_is_already_gone_from_garmin_is_done(passes: Pass) -> None:
+    """The owner deleted the calendar entry, then the workout, in Garmin Connect: Garmin's 404,
+    which the integration reports in its message, counts as done."""
     passes.state.sessions = {"s1": INTERVALS}
-    passes.account.refused = True
+    passes.run()
+    passes.ha.schedules.clear()
+    passes.state.sessions["s1"] = INTERVALS.model_copy(update={"day": date(2026, 11, 27)})
+    assert passes.run() == [("schedule", 101, "2026-11-27")]
+    passes.ha.workouts.clear()
+    del passes.state.sessions["s1"]
     assert passes.run() == []
-    assert passes.state.problems == {"garmin": LOGIN}
+    assert passes.state.garmin == {}
     status = passes.sync.status
-    assert status is not None and status.error == LOGIN
-    passes.run()
-    assert passes.account.logins == [True, False]
-    passes.account.refused = False  # garmin-login run by hand: new tokens
-    assert passes.run() == [("upload", "Fractionné"), ("schedule", 101, "2026-11-26"), ("send",)]
-    assert passes.account.logins == [True, False, False] and passes.state.problems == {}
-    passes.state.sessions["s1"] = INTERVALS.model_copy(update={"notes": ""})
-    passes.run()
-    assert passes.account.logins[-1] is True  # by itself again
+    assert status is not None and status.error is None
 
 
-def test_without_secrets_nor_tokens_nothing_is_sent_and_it_is_said_once(
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"invalid": "Garmin Connect integration is not loaded"},  # e.g. its login failed
+        {"invalid": "Garmin Connect integration is not configured"},  # its account removed
+        {"relogin": True},  # Garmin refuses the integration's tokens
+    ],
+)
+def test_an_integration_that_needs_its_owner_is_a_problem_until_it_works(
+    passes: Pass, broken: dict[str, Any]
+) -> None:
+    passes.state.sessions = {"s0": session("Côtes", "2026-11-24")}
+    passes.run()
+    del passes.state.sessions["s0"]
+    for name, value in broken.items():
+        setattr(passes.ha, name, value)
+    assert passes.run() == []  # a removal alone meets it too
+    assert passes.state.problems == {"garmin": SETUP}
+    status = passes.sync.status
+    assert status is not None and status.error == SETUP
+    passes.state.sessions = {"s1": INTERVALS, "s2": session("Footing", "2026-11-27")}
+    assert passes.run() == [] and passes.state.problems == {"garmin": SETUP}
+    passes.ha.invalid, passes.ha.relogin = None, False  # the owner repaired it in HA
+    assert passes.run() == [
+        ("delete", 101),
+        ("create", "Fractionné"),
+        ("schedule", 103, "2026-11-26"),
+        ("create", "Footing"),
+        ("schedule", 105, "2026-11-27"),
+    ]
+    assert passes.state.problems == {}
+
+
+def test_a_plain_refusal_fails_the_session_and_is_not_a_problem(
+    passes: Pass, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Home Assistant's 400 without a reason: no such service (the integration unloaded since
+    the check) or data its schema refused. Not the owner's to fix: never notified."""
+    passes.state.sessions = {"s1": INTERVALS}
+    passes.ha.loaded = False
+    monkeypatch.setattr(Sync, "_loaded", lambda self: True)  # unloaded right after the check
+    assert passes.run() == []
+    status = passes.sync.status
+    assert status is not None and status.error is not None and "(HTTP 400)" in status.error
+    assert passes.state.problems == {} and passes.state.garmin == {}
+
+
+def test_without_the_integration_nothing_is_sent_and_it_is_said_once(
     passes: Pass, caplog: pytest.LogCaptureFixture
 ) -> None:
     passes.state.sessions = {"s1": INTERVALS}
-    passes.account.linked = False
+    passes.state.problems = {"garmin": SETUP}  # met before the owner removed the integration
+    passes.ha.loaded = False
     with caplog.at_level(logging.INFO):
-        passes.run()
-        passes.run()
-    assert passes.account.logins == [] and passes.sync.status is None
-    assert [r.getMessage() for r in caplog.records] == [
-        "Garmin: no account (secrets coachbox_garmin_email and coachbox_garmin_password, or "
-        "tokens from garmin-login): nothing sent"
+        assert passes.run() == []
+        assert passes.run() == []
+    assert passes.sync.status is None and passes.state.problems == {}
+    assert [r.getMessage() for r in caplog.records if r.name == "coachbox.garmin"] == [
+        "Garmin: Home Assistant has no garmin_connect integration loaded: nothing sent"
     ]
-
-
-class Client:
-    """python-garminconnect's ``Garmin``, simulated: an MFA code asked at login, its tokens
-    written (``.client.dump``). ``refused``: the login raises the library's error."""
-
-    made: ClassVar[list["Client"]] = []
-    refused: ClassVar[bool] = False
-
-    def __init__(
-        self, email: str | None = None, password: str | None = None, prompt_mfa: Any = None
-    ) -> None:
-        self.email, self.password, self.prompt_mfa = email, password, prompt_mfa
-        self.code: str | None = None
-        self.tokenstore: str | None = None
-        self.client = self
-        Client.made.append(self)
-
-    def login(self, tokenstore: str | None = None) -> tuple[None, None]:
-        self.tokenstore = tokenstore
-        if Client.refused:
-            raise GarminConnectAuthenticationError("MFA Required but no prompt_mfa")
-        if self.prompt_mfa is not None:
-            self.code = self.prompt_mfa()
-        return None, None
-
-    def dump(self, path: str) -> None:
-        Path(path).mkdir(mode=0o700, exist_ok=True)
-        Path(path, "garmin_tokens.json").write_text("{}", encoding="utf-8")
-
-
-@pytest.fixture
-def client(monkeypatch: pytest.MonkeyPatch) -> type[Client]:
-    monkeypatch.setattr(garmin, "Garmin", Client)
-    monkeypatch.setattr(Client, "made", [])
-    monkeypatch.setattr(Client, "refused", False)
-    return Client
-
-
-def test_the_login_by_hand_asks_the_mfa_code_and_keeps_only_the_tokens(
-    client: type[Client], tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    tokens = tmp_path / "garmin"
-    asked: list[str] = []
-
-    def ask(prompt: str) -> str:
-        asked.append(prompt)
-        return "123456"
-
-    garmin.login(Account(tokens, "runner@example.org", "s3cret"), ask, ask)
-    (made,) = client.made
-    assert (made.email, made.password, made.code) == ("runner@example.org", "s3cret", "123456")
-    assert asked == ["Code MFA Garmin : "]  # e-mail and password from the secrets
-    assert made.tokenstore == str(tokens) and (tokens / "garmin_tokens.json").exists()
-    assert "s3cret" not in capsys.readouterr().out
-    assert Account(tokens).configured()  # the passes now use the tokens
-
-
-def test_without_secrets_the_login_by_hand_asks_the_e_mail_and_password(
-    client: type[Client], tmp_path: Path
-) -> None:
-    answers = {"Adresse e-mail Garmin : ": "runner@example.org", "Code MFA Garmin : ": "1"}
-    hidden: list[str] = []
-
-    def secret(prompt: str) -> str:
-        hidden.append(prompt)
-        return "typed"
-
-    garmin.login(Account(tmp_path / "garmin"), answers.__getitem__, secret)
-    assert hidden == ["Mot de passe Garmin : "]  # never echoed
-    assert (client.made[0].email, client.made[0].password) == ("runner@example.org", "typed")
-
-
-def test_a_refused_login_by_hand_says_so(client: type[Client], tmp_path: Path) -> None:
-    client.refused = True
-    with pytest.raises(SystemExit, match="GarminConnectAuthenticationError"):
-        garmin.login(Account(tmp_path / "garmin", "runner@example.org", "s3cret"), str, str)
-    assert not (tmp_path / "garmin").exists()
-
-
-def test_the_account_uses_its_secrets_only_when_asked(client: type[Client], tmp_path: Path) -> None:
-    account = Account(tmp_path / "garmin", "runner@example.org", "s3cret")
-    assert account.configured() and not Account(tmp_path / "garmin").configured()
-    account.connect(credentials=True)
-    account.connect(credentials=False)  # the tokens alone
-    assert [(c.email, c.password, c.prompt_mfa) for c in client.made] == [
-        ("runner@example.org", "s3cret", None),  # no one to type an MFA code
-        (None, None, None),
-    ]
-    assert {c.tokenstore for c in client.made} == {str(tmp_path / "garmin")}
-    client.refused = True
-    with pytest.raises(LoginNeededError):
-        account.connect(credentials=True)
+    passes.ha.loaded = True  # the owner added their account
+    assert passes.run() == [("create", "Fractionné"), ("schedule", 101, "2026-11-26")]

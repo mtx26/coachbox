@@ -156,7 +156,8 @@ class Health:
     finished: datetime = field(default_factory=lambda: datetime.now(UTC))
     """When the last pass ended (the start of the process before the first one)."""
     garmin: Status | None = None
-    """Garmin's side of the passes; None: no account, nothing is sent."""
+    """Garmin's side of the passes; None: no Home Assistant or no Garmin integration in it,
+    nothing is sent."""
 
     def problem(self, every: timedelta) -> str | None:
         if datetime.now(UTC) - self.finished > 2 * every:

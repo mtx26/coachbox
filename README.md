@@ -16,7 +16,8 @@ flowchart LR
     lia[Lia] -->|MCP: same tools| coachbox
     ai[claude.ai] -->|MCP through the MCP gate: same tools| coachbox
     coachbox -->|create_event, delete_event| tempo[Tempo]
-    coachbox -->|python-garminconnect, best effort| garmin[Garmin Connect, then the watch]
+    coachbox -->|workout services, best effort| hag[Home Assistant: Garmin Connect integration]
+    hag --> garmin[Garmin Connect, then the watch]
     coachbox -->|problems, once| ha[Home Assistant script.notifier]
 ```
 
@@ -27,9 +28,11 @@ pin a version, mount a named volume on `/state` and run with `read_only: true`. 
 `COACHBOX_*` variables and `coachbox_*` Docker secrets:
 [docs/configuration.md](docs/configuration.md).
 
-For Garmin, add the optional secrets `coachbox_garmin_email` and `coachbox_garmin_password`, then
-log in once by hand: `docker exec -it <container> python -m coachbox garmin-login`
-([docs/garmin.md](docs/garmin.md#login)).
+For Garmin, add the Garmin account in Home Assistant's Garmin Connect integration; coachbox
+uses it with `COACHBOX_HA_URL` and its Home Assistant token
+([docs/garmin.md](docs/garmin.md#set-up)).
+
+[![Add the Garmin Connect integration to My Home Assistant.](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=garmin_connect)
 
 ## Use
 
@@ -41,15 +44,15 @@ log in once by hand: `docker exec -it <container> python -m coachbox garmin-logi
 
 ## Documentation
 
-Strings that coachbox emits (problems, `/health` messages, MCP tool descriptions and errors,
-the Garmin login prompts) are in French. The docs quote them exactly, between « ».
+Strings that coachbox emits (problems, `/health` messages, MCP tool descriptions and errors)
+are in French. The docs quote them exactly, between « ».
 
 | Document | Kind | Content |
 |---|---|---|
 | [How it works](docs/how-it-works.md) | Explanation | One pass: the mailbox, Claude and its tools, the state. |
 | [Sessions](docs/sessions.md) | Reference | The structured session and its duration. |
 | [Tempo](docs/tempo.md) | Reference | What Tempo receives, fixed or flexible. |
-| [Garmin](docs/garmin.md) | Reference and how-to | The workouts, the day sent, the login, failures. |
+| [Garmin](docs/garmin.md) | Reference and how-to | Set up through Home Assistant, the workouts, the day sent, failures. |
 | [MCP server](docs/mcp.md) | Reference | The tools of Lia and claude.ai. |
 | [Monitoring](docs/monitoring.md) | Reference | Problems, notifications, `/health`, log lines. |
 | [Configuration](docs/configuration.md) | Reference | Variables, secrets, files, ports, network. |

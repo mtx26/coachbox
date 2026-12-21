@@ -18,20 +18,15 @@ How-to guides for running coachbox.
 
 ## Connect Garmin
 
-1. Optional, to let coachbox log in again by itself: create the secrets
-   `coachbox_garmin_email` and `coachbox_garmin_password`, and add them to the service.
-2. Deploy coachbox 0.8.0 or later.
-3. Log in once by hand, in the running container:
-
-   ```sh
-   docker exec -it <container> python -m coachbox garmin-login
-   ```
-
-   Type the MFA code if Garmin asks for one ([Garmin](garmin.md#first-login-by-hand)).
-4. The next pass sends the sessions of today and later. Check `garmin` in `/health`, then the
+1. Add the Garmin account in Home Assistant's Garmin Connect integration
+   ([Garmin](garmin.md#set-up)).
+2. Deploy coachbox 0.9.0 or later, with `COACHBOX_HA_URL` and the secret
+   `coachbox_ha_notify_token`.
+3. The next pass sends the sessions of today and later. Check `garmin` in `/health`, then the
    Garmin calendar and the watch.
 
-Do the same whenever a login by hand is notified ([Garmin](garmin.md#by-itself)).
+When coachbox notifies that the integration needs an action, repair it in Home Assistant
+(Settings > Devices & services > Garmin Connect): the next pass sends what waits.
 
 ## Read everything again
 
@@ -42,9 +37,9 @@ the state: delete coachbox's workouts in Garmin Connect too, or they will be dou
 
 ## Roll back
 
-A version before 0.8.0 keeps no Garmin record: once it has written the state, coming back to
-0.8.0 uploads the Garmin workouts again (delete the old ones in Garmin Connect). Keep a copy
-of the state.
+A version before 0.9.0 sends nothing to Garmin through Home Assistant and drops the Garmin
+record when it writes the state: coming back to 0.9.0 then creates the Garmin workouts again
+(delete the old ones in Garmin Connect). Keep a copy of the state.
 
 ### To 0.5.0 (Gemini)
 

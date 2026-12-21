@@ -2,11 +2,8 @@
 HTTP server on port 8000 (``coachbox.server``): ``/health``, and the MCP server for each client
 with its own token (Lia, claude.ai through the MCP gate), whose changes run one at a time with
 the passes. In a pass, Claude reads each new e-mail with the same tools, from a server of its
-own in process; Garmin is brought up to date at its end. The problems are notified through
-Home Assistant when it is configured.
-
-``python -m coachbox garmin-login``: the Garmin login by hand (``coachbox.garmin.login``), run
-in the service's container with ``docker exec -it``.
+own in process; Garmin is brought up to date at its end, through Home Assistant's Garmin
+Connect integration. The problems are notified through Home Assistant when it is configured.
 
 Configuration: environment variables ``COACHBOX_*`` and Docker secrets mounted in
 ``/run/secrets`` (file ``coachbox_<field>``), docs/configuration.md.
@@ -14,7 +11,6 @@ Configuration: environment variables ``COACHBOX_*`` and Docker secrets mounted i
 
 import logging
 import signal
-import sys
 import threading
 from collections.abc import Callable
 from contextlib import ExitStack
@@ -27,7 +23,7 @@ import httpx2
 import uvicorn
 from anthropic import AsyncAnthropic
 from mcp.server.mcpserver import MCPServer
-from pydantic import AwareDatetime, SecretStr, model_validator
+from pydantic import AwareDatetime, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from coachbox import garmin
@@ -79,18 +75,26 @@ class Settings(BaseSettings):
     held by the home's MCP gate (infrastructure#10)."""
     ha_url: str | None = None
     """Optional, Home Assistant's URL, e.g. ``http://homeassistant:8123``: with
-    ``ha_notify_token``, each problem is notified once through its ``script.notifier``."""
+    ``ha_notify_token``, each problem is notified once through ``ha_notify_service``, and the
+    sessions go to Garmin through its Garmin Connect integration, when it is loaded."""
     ha_notify_token: SecretStr | None = None
     """Docker secret ``coachbox_ha_notify_token``, optional: a long-lived access token of Home
-    Assistant."""
+    Assistant (a user without administrator rights is enough)."""
+    ha_notify_service: str = Field("script.notifier", pattern=r"^\w+\.\w+$")
+    """The Home Assistant service that notifies a problem, ``<domain>.<service>``: it takes the
+    fields ``title``, ``message``, ``sujet`` and ``urgence``."""
+    ha_timeout: float = Field(30.0, gt=0)
+    """Seconds Home Assistant may take to answer a notification or ``GET /api/config``."""
+    garmin: bool = True
+    """Send the sessions to Garmin through Home Assistant's Garmin Connect integration, when it
+    is loaded; false: never."""
+    garmin_timeout: float = Field(180.0, gt=0)
+    """Seconds a Garmin service call may take: the integration calls Garmin, then refreshes its
+    activity data (up to 60 s) before it answers. A creation cut short may still happen,
+    unknown to coachbox: a duplicate at the next pass."""
     since: AwareDatetime | None = None
     """Optional, ISO 8601 with its offset: an e-mail sent before (``Date`` header) is never
     read, e.g. the e-mails an earlier reader already imported (docs/configuration.md)."""
-    garmin_email: SecretStr | None = None
-    """Docker secret ``coachbox_garmin_email``, optional: with ``garmin_password``, coachbox
-    logs in to Garmin again by itself when its tokens stop working (without MFA)."""
-    garmin_password: SecretStr | None = None
-    """Docker secret ``coachbox_garmin_password``, optional."""
 
     @model_validator(mode="after")
     def _tokens(self) -> Self:
@@ -105,21 +109,9 @@ def secret(value: SecretStr | None) -> str | None:
     return (value.get_secret_value().strip() or None) if value else None
 
 
-def account(settings: Settings) -> garmin.Account:
-    """The Garmin account: its tokens next to the state file, in the state volume."""
-    return garmin.Account(
-        settings.state_file.parent / "garmin",
-        secret(settings.garmin_email),
-        secret(settings.garmin_password),
-    )
-
-
 def main() -> None:  # pragma: no cover - process loop, the pass is tested
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     settings = Settings()
-    if sys.argv[1:] == ["garmin-login"]:
-        garmin.login(account(settings))
-        return
     tz = ZoneInfo(settings.timezone)
     mailbox = Mailbox(
         settings.imap_host,
@@ -142,18 +134,19 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
         http = stack.enter_context(
             httpx2.Client(base_url=settings.tempo_url, headers=headers, timeout=60.0)
         )
-        notify = None
+        notify, to_garmin = None, None
         ha_token = secret(settings.ha_notify_token)
         if settings.ha_url and ha_token:
-            notify = Notifier(
-                stack.enter_context(
-                    httpx2.Client(
-                        base_url=settings.ha_url,
-                        headers={"Authorization": f"Bearer {ha_token}"},
-                        timeout=30.0,
-                    )
+            ha = stack.enter_context(
+                httpx2.Client(
+                    base_url=settings.ha_url,
+                    headers={"Authorization": f"Bearer {ha_token}"},
+                    timeout=settings.ha_timeout,
                 )
             )
+            notify = Notifier(ha, settings.ha_notify_service)
+            if settings.garmin:
+                to_garmin = garmin.Sync(ha, settings.garmin_timeout)
 
         def write_now(work: Callable[[Tempo, date], Outcome]) -> Outcome:
             return work(Tempo(http), datetime.now(tz).date())
@@ -168,8 +161,6 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
         def tools(week: date) -> MCPServer:
             # The pass's own tools change at once: the pass already holds the lock.
             return build(settings.state_file, write_now, mail_week=week)
-
-        to_garmin = garmin.Sync(account(settings))
 
         def run_pass() -> None:
             with lock:
@@ -190,7 +181,7 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
                     raise
                 finally:
                     health.finished = datetime.now(UTC)
-                    health.garmin = to_garmin.status
+                    health.garmin = None if to_garmin is None else to_garmin.status
 
         def loop() -> None:
             while not stop.is_set():
