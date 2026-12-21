@@ -45,7 +45,7 @@ class Planning:
 
     def write(self, work: Any) -> Outcome:
         with httpx2.Client(base_url="http://tempo", transport=httpx2.MockTransport(self)) as http:
-            result: Outcome = work(Tempo(http), TODAY)
+            result: Outcome = work(Tempo(http, "flexible"), TODAY)
             return result
 
 

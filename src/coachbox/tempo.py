@@ -6,7 +6,7 @@ from typing import Any
 
 import httpx2
 
-from coachbox.coach import SOURCE
+from coachbox.coach import SOURCE, CoachDays
 
 
 class TempoUnavailableError(Exception):
@@ -18,9 +18,11 @@ class RefusedError(Exception):
 
 
 class Tempo:
-    def __init__(self, http: httpx2.Client) -> None:
-        """``http``: a client with Tempo's base URL and the ``Authorization`` header."""
+    def __init__(self, http: httpx2.Client, days: CoachDays) -> None:
+        """``http``: a client with Tempo's base URL and the ``Authorization`` header; ``days``:
+        how the coach's days are sent (``COACHBOX_COACH_DAYS``)."""
         self._http = http
+        self.days = days
 
     def create(self, element: dict[str, Any]) -> str:
         """Write the element; returns Tempo's ``outcome`` (created, updated, unchanged,

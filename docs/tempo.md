@@ -16,11 +16,19 @@ Then, by case:
 - **With its day, its time and a duration**, training or race: a **fixed** activity at that
   time for that duration (`scheduling: fixed`, `start`, `duration_minutes`). Tempo never moves
   it, and it closes its day to flexible trainings (owner's rule of 21/12, #7).
-- **Another training:** a flexible activity in its week (Monday to the next Monday). Its day is
-  the suggested day `suggested_day` and its time the suggested time `suggested_time`
-  (preferences). The duration `duration_minutes` if known; otherwise Tempo keeps the training
-  « to confirm » (it refuses a fixed training without duration). The order `after`: the
-  sessions of the same week on earlier days that Tempo already has.
+- **Another training:** a flexible activity. Its window depends on `COACHBOX_COACH_DAYS`
+  ([Configuration](configuration.md#environment-variables)):
+  - `flexible` (the default): its week (Monday to the next Monday). Its day is a preference:
+    Tempo may place it on another day of the week.
+  - `fixed`: its day (0:00 to 0:00 the next day). Tempo chooses only its time. Tempo places at
+    most one training a day: a second training on the same day, or on the day of a fixed one,
+    cannot be placed.
+
+  Its day goes as the suggested day `suggested_day` and its time, if any, as the suggested time
+  `suggested_time`, a preference in both modes. The duration `duration_minutes` if known;
+  otherwise Tempo keeps the training « to confirm » (it refuses a fixed training without
+  duration). The order `after`: the sessions of the same week on earlier days that Tempo
+  already has.
 - **A training without its day but with its week:** flexible in that week, without suggested
   day nor time (Tempo takes a suggested time only with a day), and without `after`.
 - **A race without its time or its duration:** sent on the window of its day (`window_start` at
@@ -37,7 +45,8 @@ Times are local to Tempo, without offset: Tempo reads them in its time zone.
 - Tempo never overwrites an element the user locked, changed, finished or cancelled: it makes a
   proposal instead, and coachbox has nothing more to handle.
 
-Only what changed is sent. Tempo unavailable: the rest waits for the next pass, without reading
-the e-mail again. A refusal (422) is logged with the reason Tempo gives and not sent again until
-the session changes. A session whose day (or, without day, week) is past is not sent. A session
-without day nor week, or a race without day, is not saved.
+Only what changed is sent; a new `COACHBOX_COACH_DAYS` changes the window of the trainings
+still to come, sent again at the next pass. Tempo unavailable: the rest waits for the next
+pass, without reading the e-mail again. A refusal (422) is logged with the reason Tempo gives
+and not sent again until the session changes. A session whose day (or, without day, week) is
+past is not sent. A session without day nor week, or a race without day, is not saved.

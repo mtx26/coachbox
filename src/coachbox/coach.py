@@ -3,7 +3,7 @@ reads it, its final report), and the element sent to Tempo for each session (``c
 Tempo's API, source ``coach``)."""
 
 from datetime import date, timedelta
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -11,6 +11,10 @@ from coachbox.mail import Mail
 from coachbox.session import Session, minutes, text
 
 SOURCE = "coach"
+CoachDays = Literal["flexible", "fixed"]
+"""How the coach's day of a training reaches Tempo (``COACHBOX_COACH_DAYS``): ``flexible``, a
+preference (Tempo places it in its week); ``fixed``, a constraint (Tempo chooses only its
+time that day)."""
 
 INSTRUCTION = """\
 You read an e-mail from a running coach to the athlete (in French) and keep the athlete's \
@@ -68,15 +72,18 @@ def monday(day: date) -> date:
     return day - timedelta(days=day.weekday())
 
 
-def element(ref: str, session: Session, day: date, after: list[str]) -> dict[str, Any]:
+def element(
+    ref: str, session: Session, day: date, after: list[str], days: CoachDays
+) -> dict[str, Any]:
     """The ``create_event`` body of the session ``ref`` on ``day`` (a training without its day:
     a date of its week), its steps written in ``notes``. With its day, its time and a duration
     (stated, else from its steps), it is fixed at that time for that duration: Tempo never
     moves it (owner's rule of 21/12, #7). Otherwise a training is flexible in its week (Monday
-    to Monday), its day and time are suggestions (none without its day), ``after`` the sessions
-    it never precedes; a race waits in the window of its day (Tempo keeps it to confirm). Times
-    are local to Tempo (no offset: Tempo reads them in its timezone). A field left empty stays
-    absent: without a duration, Tempo keeps the training to confirm (it refuses a fixed one)."""
+    to Monday) or, with ``days`` fixed, on its day; its day and time are suggestions (none
+    without its day), ``after`` the sessions it never precedes; a race waits in the window of
+    its day (Tempo keeps it to confirm). Times are local to Tempo (no offset: Tempo reads them
+    in its timezone). A field left empty stays absent: without a duration, Tempo keeps the
+    training to confirm (it refuses a fixed one)."""
     body: dict[str, Any] = {
         "source": SOURCE,
         "external_id": ref,
@@ -100,11 +107,11 @@ def element(ref: str, session: Session, day: date, after: list[str]) -> dict[str
         }
     if duration is not None:
         body["duration_minutes"] = duration
-    week = monday(day)
+    first, length = (day, 1) if session.day is not None and days == "fixed" else (monday(day), 7)
     body |= {
         "scheduling": "flexible",
-        "window_start": f"{week}T00:00",
-        "window_end": f"{week + timedelta(days=7)}T00:00",
+        "window_start": f"{first}T00:00",
+        "window_end": f"{first + timedelta(days=length)}T00:00",
         "after": after,
     }
     if session.day is None:  # Tempo takes a suggested time only with a suggested day

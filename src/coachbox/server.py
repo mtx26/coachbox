@@ -108,9 +108,9 @@ def build(
         est remplacée en entier (en conversation, elle passe à l'origine conversation : les
         e-mails du coach ne la changent plus). Durée : celle donnée, sinon calculée à partir
         des étapes. Avec son jour, son heure et une durée, elle est fixe à cette heure ; sinon
-        le planning la place dans sa semaine, de préférence ce jour-là (sans durée, il la garde
-        « à confirmer »). Renvoie l'id, la réponse du planning (tempo), ce qu'il a reçu (sent)
-        et le problème éventuel."""
+        le planning la place ce jour-là, ou dans sa semaine de préférence ce jour-là, selon le
+        réglage de coachbox (sans durée, il la garde « à confirmer »). Renvoie l'id, la
+        réponse du planning (tempo), ce qu'il a reçu (sent) et le problème éventuel."""
 
         def work(tempo: Tempo, today: date) -> Outcome:
             return service.save(state_file, tempo, today, session, id, mail_week)

@@ -64,7 +64,7 @@ class Planning:
 
     def write(self, work: Callable[[Tempo, date], Outcome]) -> Outcome:
         with httpx2.Client(base_url="http://tempo", transport=httpx2.MockTransport(self)) as http:
-            return work(Tempo(http), TODAY)
+            return work(Tempo(http, "flexible"), TODAY)
 
 
 def unused(work: Callable[[Tempo, date], Outcome]) -> Outcome:
@@ -195,6 +195,15 @@ def test_home_assistant_s_settings_have_defaults(required: pytest.MonkeyPatch) -
     assert (settings.garmin, settings.garmin_timeout) == (False, 300.0)
     required.setenv("COACHBOX_HA_NOTIFY_SERVICE", "notifier")  # <domain>.<service>
     with pytest.raises(ValidationError, match="ha_notify_service"):
+        Settings()
+
+
+def test_the_coach_s_days_are_preferences_unless_set_fixed(required: pytest.MonkeyPatch) -> None:
+    assert Settings().coach_days == "flexible"
+    required.setenv("COACHBOX_COACH_DAYS", "fixed")
+    assert Settings().coach_days == "fixed"
+    required.setenv("COACHBOX_COACH_DAYS", "strict")
+    with pytest.raises(ValidationError, match="coach_days"):
         Settings()
 
 
