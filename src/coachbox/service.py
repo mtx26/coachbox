@@ -10,6 +10,8 @@ The state (a JSON file in the service's volume) keeps:
   coach's e-mails now describe and those saved in conversation (a generated id; coachbox 0.5
   gave ``<Message-ID>#<number in the e-mail>``); a correction keeps the id, a cancellation
   removes it;
+- ``said``: the sessions said in conversation (created there, or a coach's session saved
+  there), which an e-mail never changes; the others come from the coach's e-mails;
 - ``sent``: per external id, the last element sent to Tempo and whether Tempo has it;
 - ``problems``: what the coach sent that did not reach the planning, in French for the user
   (each one notified once, ``notified``): an e-mail Claude could not read (until it is read),
@@ -31,6 +33,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
+from mcp.server.mcpserver import MCPServer
 from pydantic import BaseModel, Field, field_validator
 
 from coachbox import coach
@@ -59,6 +62,9 @@ class State(BaseModel):
     """By e-mail (``<Message-ID>``) or session (external id): why it is not in the planning."""
     notified: dict[str, str] = {}
     """The problems already notified, with the reason notified (a new reason is notified)."""
+    said: set[str] = set()
+    """The sessions said in conversation; the others, all those of coachbox 0.5 and 0.6
+    included, come from the coach's e-mails."""
 
     @field_validator("sessions", mode="before")
     @classmethod
@@ -190,28 +196,64 @@ class Outcome(BaseModel):
 
 
 def save(
-    path: Path, tempo: Tempo, today: date, session: Session, ref: str | None = None
+    path: Path,
+    tempo: Tempo,
+    today: date,
+    session: Session,
+    ref: str | None = None,
+    mail_week: date | None = None,
 ) -> Outcome:
     """Save ``session`` (new, or replacing the session ``ref`` whole) and send it to Tempo at
-    once, without preview (owner's decision of 21/12, #5). Raises ``ChangeError`` for an
-    unknown id or a session whose day (or week) is past: it would never reach the planning."""
+    once, without preview (owner's decision of 21/12, #5). Raises ``ChangeError`` for a
+    session the change may not touch (``_check``) or whose day (or week) is past: it would
+    never reach the planning. Saved in conversation (``mail_week`` None), the session becomes
+    the person's (``said``), even a coach's: the coach's next e-mail cannot undo their edit."""
     state = State.load(path)
-    if ref is not None and ref not in state.sessions:
-        raise ChangeError(f"Séance inconnue : {ref}.")
+    if ref is not None:
+        _check(state, ref, mail_week)
     if past(session, today):
         raise ChangeError("Le jour de cette séance est passé : elle n'irait pas au planning.")
     ref = ref or uuid.uuid4().hex[:12]
-    changed = state.sessions.get(ref) != session
+    changed = state.sessions.get(ref) != session or (mail_week is None and ref not in state.said)
     state.sessions[ref] = session
+    if mail_week is None:
+        state.said.add(ref)
     return _deliver_now(state, path, tempo, today, ref, changed)
 
 
-def delete(path: Path, tempo: Tempo, today: date, ref: str) -> Outcome:
-    """Delete the session ``ref`` and remove it from Tempo at once (``ChangeError``: unknown)."""
+def delete(
+    path: Path, tempo: Tempo, today: date, ref: str, mail_week: date | None = None
+) -> Outcome:
+    """Delete the session ``ref`` and remove it from Tempo at once (``ChangeError``: a session
+    the change may not touch, ``_check``)."""
     state = State.load(path)
-    if state.sessions.pop(ref, None) is None:
-        raise ChangeError(f"Séance inconnue : {ref}.")
+    _check(state, ref, mail_week)
+    del state.sessions[ref]
+    state.said.discard(ref)
     return _deliver_now(state, path, tempo, today, ref, changed=True)
+
+
+def _check(state: State, ref: str, mail_week: date | None) -> None:
+    """Raise ``ChangeError`` unless ``ref`` is known and, for the e-mail pass (``mail_week``:
+    the Monday of the week of the e-mail it reads), a coach's session of that week or later.
+    An e-mail is data, possibly misread or forged: it never changes what the person said in
+    conversation, nor the history (an earlier week) that a removal would take from Tempo."""
+    known = state.sessions.get(ref)
+    if known is None:
+        raise ChangeError(f"Séance inconnue : {ref}.")
+    if mail_week is None:  # a conversation: every right
+        return
+    if ref in state.said:
+        raise ChangeError(
+            "Séance dite en conversation : un e-mail du coach ne peut ni la remplacer ni la "
+            "supprimer."
+        )
+    when = known.day or known.week
+    if when is None or when < mail_week:
+        raise ChangeError(
+            "Séance d'une semaine antérieure à celle de l'e-mail : un e-mail du coach ne peut ni "
+            "la remplacer ni la supprimer."
+        )
 
 
 def _deliver_now(
@@ -260,6 +302,7 @@ def notify_problems(state: State, notify: Callable[[str], None]) -> None:
 def run_once(
     mailbox: Mailbox,
     claude: Claude,
+    tools: Callable[[date], MCPServer],
     tempo: Tempo,
     path: Path,
     today: date,
@@ -267,15 +310,19 @@ def run_once(
 ) -> str | None:
     """Read the new e-mails with Claude, whose tools write the state and Tempo (stopping at the
     first e-mail it could not read), bring Tempo up to date with what waits, then notify the
-    new problems with ``notify`` (if given). Returns what kept the pass from going through (in
-    French, for ``/health``), None when nothing did; a mailbox failure raises."""
+    new problems with ``notify`` (if given). ``tools`` gives the pass's MCP server for an
+    e-mail of the week of a Monday: it changes only the coach's sessions from that week on
+    (``_check``). Returns what kept the pass from going through (in French, for ``/health``),
+    None when nothing did; a mailbox failure raises."""
     failures: list[str] = []
     for mail in mailbox.fetch(today - LOOKBACK, today):
         before = State.load(path)
         if mail.id in before.read:
             continue
         try:
-            report = claude.read(Report, coach.INSTRUCTION, coach.prompt(mail))
+            report = claude.read(
+                Report, coach.INSTRUCTION, coach.prompt(mail), tools(coach.monday(mail.sent))
+            )
         except ClaudeUnavailableError as exc:
             logger.warning("Claude: %s: the e-mail waits for the next pass", exc)
             state = _told_by_notification(before, path)

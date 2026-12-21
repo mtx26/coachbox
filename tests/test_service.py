@@ -1,6 +1,6 @@
 """A pass with a simulated Claude (it reads each e-mail and calls coachbox's own MCP tools) and
 a simulated Tempo API: what Tempo receives and what the user is told; a session saved or
-deleted in conversation; the state of coachbox 0.5.0."""
+deleted in conversation; what an e-mail may change; the state of coachbox 0.5.0 and 0.6.0."""
 
 import json
 import logging
@@ -15,13 +15,24 @@ from typing import Any
 import httpx2
 import pytest
 from fake_claude import FakeClaude, call, calls, error, message, report, saving
+from mcp.server.mcpserver import MCPServer
 
 from coachbox import coach
 from coachbox.claude import Claude
 from coachbox.mail import Mail
 from coachbox.notify import Notifier
 from coachbox.server import build
-from coachbox.service import Outcome, State, delete, deliver, past, run_once, save
+from coachbox.service import (
+    ChangeError,
+    Outcome,
+    Sent,
+    State,
+    delete,
+    deliver,
+    past,
+    run_once,
+    save,
+)
 from coachbox.session import Session
 from coachbox.tempo import Tempo
 
@@ -86,10 +97,15 @@ class Box:
         return self.mails
 
     def receive(
-        self, id_: str, *answers: httpx2.Response | Exception, text: str = "", subject: str = "Plan"
+        self,
+        id_: str,
+        *answers: httpx2.Response | Exception,
+        text: str = "",
+        subject: str = "Plan",
+        sent: date = TODAY,
     ) -> None:
         """An e-mail, and Claude's answers when it reads it."""
-        self.mails.append(Mail(id_, TODAY, text, subject))
+        self.mails.append(Mail(id_, sent, text, subject))
         self.claude.answers += answers
 
     def http(self) -> httpx2.Client:
@@ -104,10 +120,13 @@ class Box:
         before = len(self.api.calls)
         with self.http() as http:
             tempo = Tempo(http)
-            # As in the process: the pass's own tools change at once (it holds the lock).
-            tools = build(self.path, lambda work: work(tempo, TODAY))
-            claude = Claude(self.claude.client, "claude-sonnet-5-5", tools)
-            self.failure = run_once(self, claude, tempo, self.path, TODAY, self.notify)
+
+            def tools(week: date) -> MCPServer:
+                # As in the process: the pass's own tools change at once (it holds the lock).
+                return build(self.path, lambda work: work(tempo, TODAY), mail_week=week)
+
+            claude = Claude(self.claude.client, "claude-sonnet-5-5")
+            self.failure = run_once(self, claude, tools, tempo, self.path, TODAY, self.notify)
         return self.api.calls[before:]
 
     def say(self, edit: Callable[[Path, Tempo], Outcome]) -> Outcome:
@@ -636,6 +655,177 @@ def test_a_session_saved_or_deleted_is_a_change_whatever_tempo_did(box: Box) -> 
     refused = box.say(lambda path, tempo: save(path, tempo, TODAY, said("Côtes", "2026-11-25")))
     assert [o.changed for o in (waiting, gone, pending, sent, refused)] == [True] * 5
     assert box.api.calls == [("create_event", element(pending.id, "Footing", "2026-11-24"))]
+
+
+SAID = "Séance dite en conversation : un e-mail du coach ne peut ni la remplacer ni la supprimer."
+EARLIER = (
+    "Séance d'une semaine antérieure à celle de l'e-mail : un e-mail du coach ne peut ni la "
+    "remplacer ni la supprimer."
+)
+
+
+def refusals(box: Box, request: int) -> list[str]:
+    """The refusals among the tool results Claude received in the request ``request``: their
+    reason."""
+    return [
+        re.sub(r"^Error executing tool \w+: ", "", r["content"][0]["text"])
+        for r in results(box, request)
+        if r.get("is_error")
+    ]
+
+
+def test_an_e_mail_never_changes_a_session_said_in_conversation(box: Box) -> None:
+    """An e-mail is data, possibly misread or forged: what the person said stays theirs."""
+    footing = box.tell(session("Footing", "2026-11-24")).id
+    before = State.load(box.path)
+    box.receive(
+        "m1",
+        calls(
+            saving(session("Footing", "2026-11-26"), footing),
+            call("delete_session", id=footing),
+        ),
+        report(),
+    )
+    assert box.run() == []  # Tempo unchanged
+    assert refusals(box, 1) == [SAID, SAID]
+    state = State.load(box.path)
+    assert (state.sessions, state.sent, state.said) == (before.sessions, before.sent, {footing})
+    assert state.read == ["m1"] and box.failure is None  # Claude went on
+
+
+def test_an_e_mail_changes_the_coach_s_sessions_only_from_the_week_it_was_sent(box: Box) -> None:
+    """Sent on Thursday 12/11: the week of Monday 9/11 on, never the history before."""
+    old = Session.model_validate(session("Côtes", "2026-11-06"))
+    last = Session.model_validate(session("Footing", "2026-11-10"))
+    State(
+        sessions={"m0#1": old, "m0#2": last},
+        sent={
+            "m0#1": Sent(element=element("m0#1", "Côtes", "2026-11-06"), known=True),
+            "m0#2": Sent(element=element("m0#2", "Footing", "2026-11-10"), known=True),
+        },
+    ).save(box.path)
+    box.receive(
+        "m1",
+        calls(
+            call("delete_session", id="m0#1"),
+            saving(session("Côtes", "2026-11-24"), "m0#1"),
+            call("delete_session", id="m0#2"),
+        ),
+        report(),
+        sent=date(2026, 11, 12),
+    )
+    assert box.run() == [("delete_event", {"source": "coach", "external_id": "m0#2"})]
+    assert refusals(box, 1) == [EARLIER, EARLIER]
+    state = State.load(box.path)
+    assert state.sessions == {"m0#1": old} and list(state.sent) == ["m0#1"]
+
+
+MONDAY = date(2026, 11, 16)
+"""The Monday of the week of an e-mail sent on ``TODAY``."""
+
+
+def test_the_week_of_an_e_mail_starts_on_its_monday(box: Box) -> None:
+    sunday = Session.model_validate(session("Côtes", "2026-11-15"))
+    monday = Session.model_validate(session("Footing", "2026-11-16"))
+    State(sessions={"sunday": sunday, "monday": monday}).save(box.path)
+    with pytest.raises(ChangeError, match="antérieure"):
+        box.say(lambda path, tempo: delete(path, tempo, TODAY, "sunday", MONDAY))
+    box.say(lambda path, tempo: delete(path, tempo, TODAY, "monday", MONDAY))
+    weekly = said("Côtes", None, week="2026-11-18")  # a date of the e-mail's week
+    with pytest.raises(ChangeError, match="antérieure"):
+        box.say(lambda path, tempo: save(path, tempo, TODAY, weekly, "sunday", MONDAY))
+    assert State.load(box.path).sessions == {"sunday": sunday}
+
+
+def test_an_e_mail_replaces_and_deletes_the_coach_s_sessions_of_its_week(box: Box) -> None:
+    box.receive(
+        "m1",
+        calls(
+            saving(session("Footing", "2026-11-20")),
+            saving(session("Côtes", None, week="2026-11-18")),
+        ),
+        report(),
+    )
+    box.run()
+    footing, hills = box.ids()["Footing"], box.ids()["Côtes"]
+    box.receive(
+        "m2",
+        calls(
+            saving(session("Footing", "2026-11-21", duration_minutes=40), footing),
+            call("delete_session", id=hills),
+        ),
+        report(),
+    )
+    sent = box.run()
+    assert refusals(box, 3) == []
+    assert [(name, body["external_id"]) for name, body in sent] == [
+        ("create_event", footing),
+        ("delete_event", hills),
+    ]
+    state = State.load(box.path)
+    assert list(state.sessions) == [footing] and state.said == set()  # still the coach's
+
+
+def test_a_coach_s_session_changed_in_conversation_becomes_the_person_s(box: Box) -> None:
+    """Saved in conversation, even unchanged, a session of the coach becomes the person's: the
+    coach's next e-mail cannot undo their edit. Deleted in conversation: gone."""
+    box.receive(
+        "m1",
+        calls(
+            saving(session("Footing", "2026-11-24")),
+            saving(session("Côtes", "2026-11-25")),
+        ),
+        report(),
+    )
+    box.run()
+    footing, hills = box.ids()["Footing"], box.ids()["Côtes"]
+    assert State.load(box.path).said == set()
+    taken = box.tell(session("Footing", "2026-11-24"), footing)
+    assert (taken.changed, taken.tempo) == (True, None)  # nothing new for Tempo
+    assert box.say(lambda path, tempo: delete(path, tempo, TODAY, hills)).tempo == "deleted"
+    assert State.load(box.path).said == {footing}
+    box.receive("m2", calls(call("delete_session", id=footing)), report())
+    assert box.run() == []
+    assert len(refusals(box, 3)) == 1
+    assert list(State.load(box.path).sessions) == [footing]
+
+
+def test_coach_sessions_says_where_each_session_comes_from(box: Box) -> None:
+    box.receive("m1", calls(saving(session("Footing", "2026-11-24"))), report())
+    box.run()
+    box.tell(session("Côtes", "2026-11-25"))
+    box.receive("m2", calls(call("coach_sessions")), report())
+    box.run()
+    listed = json.loads(results(box, 3)[0]["content"][0]["text"])["sessions"]
+    assert [(s["title"], s["origin"]) for s in listed] == [
+        ("Footing", "coach"),
+        ("Côtes", "conversation"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("written", "ref"),
+    [
+        (Path(__file__).with_name("v0.5.0-state.json").read_text(encoding="utf-8"), "m1#3"),
+        (  # as coachbox 0.6.0 wrote it: the steps, no origin
+            json.dumps(
+                {
+                    "sessions": {"0123456789ab": session("Footing", "2026-11-24")},
+                    "sent": {"0123456789ab": {"element": {}, "known": True}},
+                }
+            ),
+            "0123456789ab",
+        ),
+    ],
+)
+def test_the_sessions_of_an_earlier_state_came_from_the_coach_s_e_mails(
+    box: Box, written: str, ref: str
+) -> None:
+    box.path.write_text(written, encoding="utf-8")
+    assert State.load(box.path).said == set()
+    box.receive("m9", calls(call("delete_session", id=ref)), report())
+    assert ("delete_event", {"source": "coach", "external_id": ref}) in box.run()
+    assert refusals(box, 1) == [] and ref not in State.load(box.path).sessions
 
 
 def test_the_state_of_coachbox_0_5_0_is_kept_and_a_timed_training_becomes_fixed(

@@ -34,11 +34,18 @@ Une passe toutes les 30 minutes (`python -m coachbox`) :
    (`tool_runner`) lui donne les outils du serveur MCP de coachbox, ceux de Lia et claude.ai
    (une seule définition), joints en mémoire (SDK MCP 2.x), en `strict: true`, sauf
    `check_mail` (pas de passe dans une passe). Claude lit `coach_sessions` (les séances déjà
-   connues, avec leur identifiant), puis appelle `save_session` pour chaque séance de l'e-mail,
-   dans l'ordre de ses jours : avec l'identifiant d'une séance que l'e-mail redonne, changée ou
-   non, sinon sans ; `delete_session` pour une annulation ; un plan qui remplace celui d'une
-   semaine supprime les séances de cette semaine qu'il ne contient plus. Chaque appel est
-   enregistré et envoyé à Tempo tout de suite, comme en conversation. Une séance a son type
+   connues, avec leur identifiant et leur origine), puis appelle `save_session` pour chaque
+   séance de l'e-mail, dans l'ordre de ses jours : avec l'identifiant d'une séance que l'e-mail
+   redonne, changée ou non, sinon sans ; `delete_session` pour une annulation ; un plan qui
+   remplace celui d'une semaine supprime les séances du coach de cette semaine qu'il ne
+   contient plus. Chaque appel est enregistré et envoyé à Tempo tout de suite, comme en
+   conversation. **Dans la passe, le code** (pas la consigne) ne laisse remplacer ou supprimer
+   qu'une séance venue des e-mails du coach (origine `coach`) dont le jour (ou la semaine) est
+   au plus tôt le lundi de la semaine de l'e-mail : une séance dite en conversation (origine
+   `conversation`) ou plus ancienne reste visible, en lecture seule ; l'appel est refusé avec
+   sa raison et rien ne change. Un e-mail mal lu ou piégé ne touche ainsi ni à ce que
+   l'utilisateur a dit, ni à l'historique que Tempo a reçu. Une séance que la passe crée a
+   l'origine `coach`. Une séance a son type
    (entraînement ou compétition), son titre, son jour (à défaut, la semaine indiquée), son
    heure, sa durée totale si le coach la donne, ses étapes si le coach les donne, et son
    contenu (les mots du coach, dans `notes`). Un champ incertain reste vide, jamais deviné. Le
@@ -90,10 +97,11 @@ Une passe toutes les 30 minutes (`python -m coachbox`) :
    jour, la semaine) est passé n'est pas envoyée ; une séance sans jour ni semaine, ou une
    compétition sans jour, n'est pas enregistrée.
 
-L'état (e-mails lus, séances structurées, éléments envoyés) est un fichier JSON,
-`COACHBOX_STATE_FILE` (`/state/state.json`), réécrit en entier puis renommé à chaque étape.
-L'état de coachbox 0.5 est relu tel quel (ses séances, sans étapes, et ce que Tempo a reçu) ;
-à la première passe, seul un entraînement qui a jour, heure et durée est renvoyé, en fixe.
+L'état (e-mails lus, séances structurées, séances dites en conversation `said`, éléments
+envoyés) est un fichier JSON, `COACHBOX_STATE_FILE` (`/state/state.json`), réécrit en entier
+puis renommé à chaque étape. L'état de coachbox 0.5 est relu tel quel (ses séances, sans
+étapes, et ce que Tempo a reçu) ; à la première passe, seul un entraînement qui a jour, heure
+et durée est renvoyé, en fixe. Les séances d'un état de 0.5 ou 0.6 ont l'origine `coach`.
 
 ## Lia et claude.ai
 
@@ -106,9 +114,12 @@ service s'arrête au démarrage). Les consignes du serveur le disent : une séan
 crée par `save_session`, jamais dans Tempo directement.
 
 - `coach_sessions` : les séances (celles des e-mails et celles dites en conversation) avec
-  leur identifiant, leurs étapes et si le planning les a (`in_planning`).
+  leur identifiant, leur origine (`origin` : `coach` ou `conversation`), leurs étapes et si
+  le planning les a (`in_planning`).
 - `save_session` : enregistre une [séance structurée](#séance-structurée), nouvelle, ou à la
-  place de la séance dont l'identifiant `id` est donné (remplacée en entier), et l'envoie au
+  place de la séance dont l'identifiant `id` est donné (remplacée en entier ; une séance du
+  coach passe alors à l'origine `conversation`, même inchangée : l'e-mail suivant du coach ne
+  défait pas la modification de l'utilisateur), et l'envoie au
   planning **tout de suite, sans aperçu**. Le résultat donne `id`, la réponse de Tempo
   (`tempo` : `created`, `updated`, `unchanged`, `proposed` si l'utilisateur l'a modifiée dans
   Tempo, `refused`), l'élément envoyé (`sent`) et le problème éventuel (`problem` : refus de
@@ -263,7 +274,8 @@ s'arrête au démarrage en le nommant.
   Chaque séance garde les notes et la durée que Tempo a reçues (les étapes en texte, la durée
   calculée) : 0.5.0, qui les envoie telles quelles, ne renvoie qu'un entraînement fixe, une
   fois, en flexible à son jour et son heure conseillés. Les étapes sont perdues dans
-  coachbox, ainsi que celles d'une séance que Tempo n'a jamais reçue.
+  coachbox, ainsi que celles d'une séance que Tempo n'a jamais reçue. 0.5.0 ignore l'origine
+  (`said`) : de retour sur une version suivante, toutes les séances ont l'origine `coach`.
 - Relire tout depuis le début : arrêter le service et supprimer le fichier d'état. Les
   e-mails des 14 derniers jours (envoyés depuis `COACHBOX_SINCE` s'il est réglé) sont relus,
   et leurs séances reçoivent de nouveaux identifiants : celles que Tempo a déjà font doublon

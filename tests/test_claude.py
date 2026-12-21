@@ -11,6 +11,7 @@ from typing import Any
 import httpx2
 import pytest
 from fake_claude import FakeClaude, call, calls, error, message, report, saving
+from mcp.server.mcpserver import MCPServer
 
 from coachbox.claude import Claude, ClaudeUnavailableError
 from coachbox.coach import Report
@@ -51,18 +52,23 @@ class Planning:
 def reader(tmp_path: Path, *answers: httpx2.Response | Exception) -> tuple[Claude, FakeClaude]:
     api = FakeClaude()
     api.answers += answers
-    return Claude(api.client, MODEL, build(tmp_path / "state.json", Planning().write)), api
+    return Claude(api.client, MODEL), api
+
+
+def tools(tmp_path: Path, planning: Planning | None = None) -> MCPServer:
+    """The tools Claude reads with (those of a conversation: every right)."""
+    return build(tmp_path / "state.json", (planning or Planning()).write)
 
 
 def test_claude_acts_with_coachbox_s_own_tools_then_reports(tmp_path: Path) -> None:
     planning = Planning()
     api = FakeClaude()
     api.answers += [calls(call("coach_sessions")), calls(saving(FOOTING)), report("Côtes")]
-    claude = Claude(api.client, MODEL, build(tmp_path / "state.json", planning.write))
+    claude = Claude(api.client, MODEL)
 
-    assert claude.read(Report, "Lis l'e-mail.", "E-mail:\nFooting mardi") == Report(
-        unclear=["Côtes"]
-    )
+    assert claude.read(
+        Report, "Lis l'e-mail.", "E-mail:\nFooting mardi", tools(tmp_path, planning)
+    ) == Report(unclear=["Côtes"])
     (ref,) = State.load(tmp_path / "state.json").sessions  # saved by the tool, sent at once
     assert [(path, body["external_id"]) for path, body in planning.calls] == [
         ("/v1/operations/create_event", ref)
@@ -91,7 +97,7 @@ def test_claude_acts_with_coachbox_s_own_tools_then_reports(tmp_path: Path) -> N
 
 def test_a_refused_call_goes_back_to_claude_which_goes_on(tmp_path: Path) -> None:
     claude, api = reader(tmp_path, calls(call("delete_session", id="m9#1")), report())
-    assert claude.read(Report, "Lis.", "E-mail") == Report(unclear=[])
+    assert claude.read(Report, "Lis.", "E-mail", tools(tmp_path)) == Report(unclear=[])
     (result,) = api.asked[1]["messages"][-1]["content"]
     assert result["is_error"] is True and "inconnue" in result["content"][0]["text"]
 
@@ -124,7 +130,7 @@ def test_without_a_usable_answer_claude_is_unavailable(
 ) -> None:
     claude, _ = reader(tmp_path, answer)
     with pytest.raises(ClaudeUnavailableError, match=f"^{re.escape(reason)}$"):
-        claude.read(Report, "Lis.", "E-mail")
+        claude.read(Report, "Lis.", "E-mail", tools(tmp_path))
 
 
 def test_an_e_mail_read_for_too_long_is_given_up(
@@ -134,7 +140,7 @@ def test_an_e_mail_read_for_too_long_is_given_up(
     monkeypatch.setattr("coachbox.claude.READ_SECONDS", 0)
     claude, api = reader(tmp_path, report())
     with pytest.raises(ClaudeUnavailableError, match=r"^lecture de plus de 5 minutes$"):
-        claude.read(Report, "Lis.", "E-mail")
+        claude.read(Report, "Lis.", "E-mail", tools(tmp_path))
     assert api.asked == []
 
 
@@ -143,7 +149,7 @@ def test_claude_is_asked_at_most_20_times_per_e_mail(tmp_path: Path) -> None:
     turns = [calls(call("coach_sessions")) for _ in range(20)]
     claude, api = reader(tmp_path, *turns, report())
     with pytest.raises(ClaudeUnavailableError, match=r"^réponse coupée$"):
-        claude.read(Report, "Lis.", "E-mail")
+        claude.read(Report, "Lis.", "E-mail", tools(tmp_path))
     assert len(api.asked) == 20
 
 
@@ -152,7 +158,7 @@ def test_one_usage_line_per_call_without_the_e_mail(
 ) -> None:
     claude, _ = reader(tmp_path, calls(saving(FOOTING)), report())
     with caplog.at_level(logging.INFO):
-        claude.read(Report, "Lis.", "E-mail secret : Footing mardi")
+        claude.read(Report, "Lis.", "E-mail secret : Footing mardi", tools(tmp_path))
     lines = [r.getMessage() for r in caplog.records if r.name == "coachbox.claude"]
     assert len(lines) == 2
     assert all(

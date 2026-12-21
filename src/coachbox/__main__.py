@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 import httpx2
 import uvicorn
 from anthropic import AsyncAnthropic
+from mcp.server.mcpserver import MCPServer
 from pydantic import AwareDatetime, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -140,19 +141,18 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
                 return write_now(work)
 
         key = settings.anthropic_api_key.get_secret_value().strip()
-        # The pass's own tools change at once: the pass already holds the lock.
-        claude = Claude(
-            lambda: AsyncAnthropic(api_key=key),
-            settings.claude_model,
-            build(settings.state_file, write_now),
-        )
+        claude = Claude(lambda: AsyncAnthropic(api_key=key), settings.claude_model)
+
+        def tools(week: date) -> MCPServer:
+            # The pass's own tools change at once: the pass already holds the lock.
+            return build(settings.state_file, write_now, mail_week=week)
 
         def run_pass() -> None:
             with lock:
                 today = datetime.now(tz).date()
                 try:
                     health.failure = run_once(
-                        mailbox, claude, Tempo(http), settings.state_file, today, notify
+                        mailbox, claude, tools, Tempo(http), settings.state_file, today, notify
                     )
                 except Exception as exc:
                     health.failure = f"La passe a échoué ({type(exc).__name__})."

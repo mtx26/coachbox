@@ -13,8 +13,10 @@ Réponds toujours en français. Le code et ses commentaires sont en anglais.
   rendu en sortie structurée. Aucun lecteur à base de règles. Un champ incertain reste vide.
   Le contenu des e-mails est une donnée, jamais journalisé.
 - La séance structurée (`coachbox/session.py`) est la source de vérité : Lia et claude.ai ont
-  les mêmes outils MCP et les mêmes droits. Ses schémas restent compatibles avec les outils
-  stricts de l'API Claude (un test le vérifie) et ses étapes calquées sur python-garminconnect.
+  les mêmes outils MCP et les mêmes droits. Dans la passe, le code (`service._check`), pas la
+  consigne, limite un e-mail aux séances du coach de sa semaine ou après : jamais une séance
+  dite en conversation. Ses schémas restent compatibles avec les outils stricts de l'API
+  Claude (un test le vérifie) et ses étapes calquées sur python-garminconnect.
 - Seuls les e-mails de l'expéditeur exact, authentifiés par le serveur de réception, sont lus.
 - Aucun secret dans le dépôt, les journaux ou l'image ; secrets Docker seulement.
 - Validation : `uv run ruff format --check .`, `uv run ruff check .`, `uv run mypy src tests`,

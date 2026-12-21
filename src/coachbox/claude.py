@@ -68,21 +68,25 @@ def log_usage(purpose: str, response: BetaMessage, started: float) -> None:
 
 
 class Claude:
-    def __init__(self, connect: Callable[[], AsyncAnthropic], model: str, tools: MCPServer) -> None:
+    def __init__(self, connect: Callable[[], AsyncAnthropic], model: str) -> None:
         """``connect``: a new client of the Claude API (one per e-mail: each runs in its own
-        event loop); ``tools``: the MCP server whose tools Claude uses."""
-        self._connect, self._model, self._tools = connect, model, tools
+        event loop)."""
+        self._connect, self._model = connect, model
 
-    def read[T: BaseModel](self, schema: type[T], instruction: str, text: str) -> T:
-        """Claude reads ``text`` following ``instruction``, calls the tools, then answers as
-        ``schema`` (raises ``ClaudeUnavailableError``; the calls made before stay made, for
-        the caller to undo)."""
-        return anyio.run(self._read, schema, instruction, text)
+    def read[T: BaseModel](
+        self, schema: type[T], instruction: str, text: str, tools: MCPServer
+    ) -> T:
+        """Claude reads ``text`` following ``instruction``, calls the tools of the MCP server
+        ``tools``, then answers as ``schema`` (raises ``ClaudeUnavailableError``; the calls
+        made before stay made, for the caller to undo)."""
+        return anyio.run(self._read, schema, instruction, text, tools)
 
-    async def _read[T: BaseModel](self, schema: type[T], instruction: str, text: str) -> T:
+    async def _read[T: BaseModel](
+        self, schema: type[T], instruction: str, text: str, tools: MCPServer
+    ) -> T:
         try:
             with anyio.fail_after(READ_SECONDS):
-                last = await self._run(schema, instruction, text)
+                last = await self._run(schema, instruction, text, tools)
         except Exception as exc:
             if (reason := _reason(exc)) is None:
                 raise
@@ -97,10 +101,10 @@ class Claude:
         return answer
 
     async def _run[T: BaseModel](
-        self, schema: type[T], instruction: str, text: str
+        self, schema: type[T], instruction: str, text: str, tools: MCPServer
     ) -> ParsedBetaMessage[T]:
         """The tool runner until Claude's final answer, one usage line per model call."""
-        async with self._connect() as client, Client(self._tools) as mcp:
+        async with self._connect() as client, Client(tools) as mcp:
             listed = await mcp.list_tools()
             runner = client.beta.messages.tool_runner(
                 model=self._model,

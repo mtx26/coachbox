@@ -76,6 +76,7 @@ def saved(path: Path) -> State:
             "<m1>#1": session("Footing", date(2026, 11, 24)),
         },
         sent={"<m1>#1": Sent(element={"title": "Footing"}, known=True)},
+        said={"<m1>#2"},  # changed in conversation
     )
     state.save(path)
     return state
@@ -91,9 +92,9 @@ def test_the_coach_s_sessions_by_day_with_whether_the_planning_has_them(tmp_path
     saved(path)
     result = anyio.run(call, path, lambda: None, "coach_sessions")
     listed = result.structured_content["sessions"]
-    assert [(s["id"], s["title"], s["day"], s["in_planning"]) for s in listed] == [
-        ("<m1>#1", "Footing", "2026-11-24", True),
-        ("<m1>#2", "Fractionné", "2026-11-26", False),
+    assert [(s["id"], s["title"], s["day"], s["origin"], s["in_planning"]) for s in listed] == [
+        ("<m1>#1", "Footing", "2026-11-24", "coach", True),
+        ("<m1>#2", "Fractionné", "2026-11-26", "conversation", False),
     ]
     assert "replaces" not in listed[0]
 
