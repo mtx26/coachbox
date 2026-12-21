@@ -229,7 +229,7 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
             else:
                 logger.info("no phone in COACHBOX_HA_NOTIFY_PHONES: nothing is notified")
             if settings.garmin:
-                to_garmin = garmin.Sync(ha, settings.garmin_timeout)
+                to_garmin = garmin.Sync(ha, settings.garmin_timeout, tz)
 
         def write_now(work: Callable[[Tempo, date], Outcome]) -> Outcome:
             return work(Tempo(http, settings.coach_days), datetime.now(tz).date())

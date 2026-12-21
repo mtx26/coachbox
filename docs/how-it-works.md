@@ -9,7 +9,8 @@ One pass runs every `COACHBOX_POLL_INTERVAL` (`python -m coachbox`), or at once 
    each change goes to Tempo at once.
 4. [Report](#report): Claude's final answer, or the e-mail is undone and waits.
 5. [Tempo](tempo.md) is brought up to date with what waits.
-6. [Garmin](garmin.md) is brought up to date through Home Assistant, best effort.
+6. [Garmin](garmin.md) is brought up to date through Home Assistant, best effort, on the days
+   Tempo placed the sessions on.
 7. Each new [problem](monitoring.md#problems) is notified once.
 
 ## Mailbox

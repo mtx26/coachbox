@@ -17,7 +17,9 @@ The CI runs the same checks on every push and pull request. The tests call no re
 
 - the Claude API is simulated: `tests/fake_claude.py` replays tool calls and answers through
   `httpx2.MockTransport`;
-- Tempo's API, the IMAP server and Home Assistant are simulated;
+- Tempo's API is simulated: `tests/fake_tempo.py` answers the writes and `list_activities`,
+  refused as before Tempo#42 or answered as Tempo#42 decided;
+- the IMAP server and Home Assistant are simulated;
 - Home Assistant's Garmin Connect integration is simulated: `tests/fake_ha.py` answers
   `GET /api/config` and the workout services as Home Assistant does, errors included. No test
   calls Home Assistant or Garmin.

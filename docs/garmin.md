@@ -1,8 +1,8 @@
 # Garmin
 
-coachbox turns each session into a running workout of Garmin Connect and schedules it on its
-day in the Garmin calendar. Garmin's own calendar sync then brings it to the watch, where the
-workout can be followed step by step.
+coachbox turns each session into a running workout of Garmin Connect and schedules it in the
+Garmin calendar on the day Tempo placed it on. Garmin's own calendar sync then brings it to the
+watch, where the workout can be followed step by step.
 
 coachbox does not log in to Garmin. It goes through the
 [Garmin Connect integration](https://github.com/cyberjunky/home-assistant-garmin_connect) of
@@ -43,14 +43,16 @@ nothing is sent and `/health` shows `"garmin": null`.
 
 At the end of each pass, after [Tempo](tempo.md): every 30 minutes, or at once with
 `check_mail`. A session saved or deleted in conversation reaches Garmin at the next pass; the
-conversation never waits for Garmin.
+conversation never waits for Garmin. Each pass first reads, in one call, where Tempo placed the
+sessions ([below](#the-day-sent-to-garmin)).
 
 coachbox calls the workout services only when there is something to send.
 
 ## What is sent
 
-Every session with a day ([below](#the-day-sent-to-garmin)), training or race, whose day is
-today or later. A session whose day is past is neither sent nor changed in Garmin.
+Every session with its day, training or race, whose day in Garmin
+([below](#the-day-sent-to-garmin)) is today or later. A session whose day is past is neither
+sent nor changed in Garmin.
 
 ### Workout
 
@@ -78,12 +80,26 @@ Steps and repeat groups are numbered in order (`stepOrder`).
 
 ### The day sent to Garmin
 
-The session's own day: the date of a fixed session, the suggested day of a flexible one
-([Tempo](tempo.md#the-element)). A training known only by its week has no day: it is not sent.
+The day Tempo placed the session on. The coach's days are preferences: with
+`COACHBOX_COACH_DAYS=flexible`, Tempo may place a training on another day of its week
+([Tempo](tempo.md#the-element)). When Tempo moves it, the next pass moves it in Garmin too:
+unscheduled, then scheduled on the new day.
 
-Tempo may place a flexible session on another day, but coachbox cannot read where yet. Once
-Tempo exposes it ([Tempo#42](https://github.com/mtx26/Tempo/issues/42)), Garmin will receive
-the day Tempo placed the session on. The rule is the function `day` in `coachbox/garmin.py`.
+- **Read once per pass**, before sending: `list_activities` filtered by the source `coach`
+  ([Tempo](tempo.md#where-tempo-placed-a-session)). The day is the date, in `COACHBOX_TIMEZONE`,
+  of the session's start in Tempo.
+- **A fixed session** (its day, time and duration) keeps its own day: Tempo never moves it.
+  With `COACHBOX_COACH_DAYS=fixed`, Tempo places every training on its own day.
+- **A session done or missed** in Tempo stays on the day it was planned.
+- **Fallback: the session's own day** (the suggested day of a flexible one), when Tempo has not
+  placed it (a training « to confirm », without duration), or when Tempo cannot say where it
+  placed the sessions: Tempo unreachable, or refusing the read until
+  [Tempo#42](https://github.com/mtx26/Tempo/issues/42) lets coachbox's token read its own
+  elements. The log says it once per cause; it is neither a `/health` error nor notified.
+- **A training known only by its week** has no day of its own: it is not sent.
+
+The rule is the function `day` in `coachbox/garmin.py`; Tempo's answer is read by `placements`
+in `coachbox/tempo.py`.
 
 ### To the watch
 
@@ -99,7 +115,8 @@ The state keeps, for each session id (`garmin` in `/state/state.json`): the work
   workout id is saved in between.
 - **Unchanged session:** nothing is sent.
 - **Changed session:** its workout is replaced in place (same id, its calendar entry stays);
-  if its day changed, it is unscheduled, then scheduled on the new day.
+  if its day changed (in coachbox or in Tempo), it is unscheduled, then scheduled on the new
+  day.
 - **Deleted or cancelled session**, or one that no longer has a day: its workout is deleted,
   with its calendar entry.
 
@@ -116,6 +133,8 @@ have created the workout, unknown to coachbox, which creates it again at the nex
 A failure never blocks the session, Tempo or the HTTP status of `/health`. It fills the
 `garmin` field of `/health` ([Monitoring](monitoring.md#get-health)) and the log. Only an
 integration that needs its owner is notified; a failure that the next pass may not meet is not.
+Tempo unable to say where it placed the sessions is not a failure: the sessions go on their own
+day ([above](#the-day-sent-to-garmin)).
 
 | `garmin.error` | When | Then |
 |---|---|---|

@@ -17,6 +17,7 @@ import httpx2
 import pytest
 import uvicorn
 from fake_ha import FakeHomeAssistant
+from fake_tempo import FakeTempo
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from pydantic import ValidationError
@@ -361,14 +362,15 @@ def test_health_never_tells_a_session_to_anyone(
     """/health has no token: a Garmin failure is told there without the session (its title,
     day or id) nor what Home Assistant or Garmin answered, which only the log gives."""
     ha = FakeHomeAssistant()
-    to_garmin = Sync(ha.client(), timeout=180.0)
+    to_garmin = Sync(ha.client(), timeout=180.0, tz=UTC)
+    tempo = Tempo(FakeTempo().client(), "flexible")  # as before Tempo#42: the sessions' days
     state = State(sessions={"0123456789ab": session("Séance secrète", date(2026, 11, 26))})
     health = Health()
     guarded = served(tmp_path / "state.json", health=health)
     for failing in ({"create_workout"}, {"delete_workout"}):  # sending, then removing
         ha.failing = failing
         with caplog.at_level(logging.WARNING):
-            to_garmin(state, TODAY, lambda: None)
+            to_garmin(state, TODAY, lambda: None, tempo)
         health.garmin = to_garmin.status
         sent = ask(guarded, "/health", None, "GET")
         said = json.loads(sent[1]["body"])
@@ -380,7 +382,7 @@ def test_health_never_tells_a_session_to_anyone(
         assert "failed" not in body  # Home Assistant's message: "Failed to ...: POST failed"
         assert "0123456789ab" in caplog.text and "POST failed: 503" in caplog.text  # the log
         ha.failing = set()
-        to_garmin(state, TODAY, lambda: None)  # sent, then removed
+        to_garmin(state, TODAY, lambda: None, tempo)  # sent, then removed
         state.sessions.clear()
 
 
