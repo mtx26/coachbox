@@ -21,6 +21,7 @@ from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from pydantic import ValidationError
 
+from coachbox import coach
 from coachbox.__main__ import Settings
 from coachbox.coach import Report
 from coachbox.garmin import SETUP, Status, Sync
@@ -167,18 +168,104 @@ def required(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
     return monkeypatch
 
 
-def test_settings_refuse_one_token_for_lia_and_claude(required: pytest.MonkeyPatch) -> None:
+def test_settings_refuse_one_token_for_two_clients(required: pytest.MonkeyPatch) -> None:
     monkeypatch = required
     # Left in the stack until the e-mails are checked with Claude (#6): ignored.
     monkeypatch.setenv("COACHBOX_VERTEX_PROJECT_ID", "project")
-    assert Settings().claude_token is None  # both optional
+    assert Settings().tokens == {}  # each optional
     assert Settings().claude_model == "claude-sonnet-5-5"
     monkeypatch.setenv("COACHBOX_LIA_TOKEN", TOKEN)
+    assert Settings().tokens == {"lia": TOKEN}
     monkeypatch.setenv("COACHBOX_CLAUDE_TOKEN", CLAUDE)
-    Settings()
+    assert Settings().tokens == TOKENS
     monkeypatch.setenv("COACHBOX_CLAUDE_TOKEN", f"{TOKEN}\n")
-    with pytest.raises(ValidationError, match="must differ"):
+    with pytest.raises(ValidationError, match="its own token"):
         Settings()
+
+
+def test_the_mcp_clients_are_named_by_a_setting(
+    required: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    required.setattr("coachbox.__main__.SECRETS_DIR", tmp_path)
+    (tmp_path / "coachbox_phone_token").write_text(f"{TOKEN}\n")  # a Docker secret
+    required.setenv("COACHBOX_LIA_TOKEN", CLAUDE)  # no longer a client: not served
+    required.setenv("COACHBOX_MCP_CLIENTS", "phone, laptop")
+    settings = Settings()
+    assert settings.mcp_clients == ["phone", "laptop"]
+    assert settings.tokens == {"phone": TOKEN}  # laptop has no token: not served
+    required.setenv("COACHBOX_MCP_CLIENTS", "Phone")  # its secret's name, in lower case
+    with pytest.raises(ValidationError, match="mcp_clients"):
+        Settings()
+
+
+def test_the_household_s_settings_default_to_its_values(required: pytest.MonkeyPatch) -> None:
+    required.setenv("COACHBOX_SENDER", "coach@club.be")  # its former name
+    settings = Settings()
+    assert settings.senders == ["coach@club.be"]
+    assert (settings.imap_port, settings.imap_timeout, settings.imap_max_bytes) == (
+        993,
+        60.0,
+        1_000_000,
+    )
+    assert (settings.poll_interval, settings.lookback_days) == (30.0, 14)
+    assert (settings.tempo_timeout, settings.port, settings.mcp_clients) == (
+        60.0,
+        8000,
+        ["lia", "claude"],
+    )
+    assert (settings.claude_effort, settings.claude_max_tokens) == ("medium", 16_000)
+    assert (settings.claude_turns, settings.claude_timeout) == (20, 300.0)
+    assert settings.instruction() == coach.INSTRUCTION
+    required.setenv("COACHBOX_SENDERS", "coach@club.be, adjoint@club.be")
+    assert Settings().senders == ["coach@club.be", "adjoint@club.be"]
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("IMAP_PORT", "0"),
+        ("IMAP_PORT", "65536"),
+        ("PORT", "0"),
+        ("PORT", "65536"),
+        ("IMAP_TIMEOUT", "0"),
+        ("IMAP_MAX_BYTES", "0"),
+        ("POLL_INTERVAL", "0"),
+        ("LOOKBACK_DAYS", "0"),
+        ("TEMPO_TIMEOUT", "0"),
+        ("CLAUDE_EFFORT", "extreme"),
+        ("CLAUDE_MAX_TOKENS", "0"),
+        ("CLAUDE_TURNS", "0"),
+        ("CLAUDE_TIMEOUT", "0"),
+        ("SENDERS", " , "),
+    ],
+)
+def test_settings_out_of_bounds_stop_coachbox(
+    required: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    required.setenv(f"COACHBOX_{name}", value)
+    with pytest.raises(ValidationError, match=name.lower()):
+        Settings()
+
+
+def test_the_highest_ports_are_accepted(required: pytest.MonkeyPatch) -> None:
+    required.setenv("COACHBOX_IMAP_PORT", "65535")
+    required.setenv("COACHBOX_PORT", "1")
+    assert (Settings().imap_port, Settings().port) == (65535, 1)
+
+
+def test_the_coach_s_part_of_the_instruction_comes_from_a_file(
+    required: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    guide = tmp_path / "coach.md"
+    guide.write_text("The coach writes in English.\n", encoding="utf-8")
+    required.setenv("COACHBOX_COACH_PROMPT_FILE", str(guide))
+    instruction = Settings().instruction()
+    assert instruction.startswith(coach.RULES)  # the rules stay
+    assert instruction.endswith("The coach writes in English.\n")
+    assert "Repos" not in instruction  # the default coach's words are gone
+    guide.unlink()
+    with pytest.raises(FileNotFoundError):  # at startup, not at the first e-mail
+        Settings().instruction()
 
 
 def test_home_assistant_s_settings_have_defaults(required: pytest.MonkeyPatch) -> None:
@@ -228,7 +315,20 @@ def test_health_without_a_token_says_what_kept_the_last_pass_from_going_through(
     assert json.loads(sent[1]["body"])["problem"] == health.failure
     health.failure = None
     health.finished = datetime.now(UTC) - timedelta(hours=2)  # the passes stopped
-    assert ask(guarded, "/health", None, "GET")[0]["status"] == 503
+    sent = ask(guarded, "/health", None, "GET")
+    assert sent[0]["status"] == 503
+    assert json.loads(sent[1]["body"])["problem"] == (
+        "Aucune passe terminée depuis plus d'une heure."  # twice the 30 minutes between passes
+    )
+
+
+def test_health_waits_twice_the_interval_between_passes() -> None:
+    health = Health(finished=datetime.now(UTC) - timedelta(minutes=19))
+    assert health.problem(timedelta(minutes=10)) is None
+    health.finished = datetime.now(UTC) - timedelta(minutes=21)
+    assert (
+        health.problem(timedelta(minutes=10)) == "Aucune passe terminée depuis plus de 20 minutes."
+    )
 
 
 def test_health_says_how_garmin_went_without_changing_its_status(tmp_path: Path) -> None:

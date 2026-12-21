@@ -71,7 +71,7 @@ expects 200.
 | Status | When |
 |---|---|
 | 200 | The last pass went through. |
-| 503 | The last pass failed, or no pass has finished for more than an hour. |
+| 503 | The last pass failed, or no pass has finished for more than twice `COACHBOX_POLL_INTERVAL`. |
 
 Garmin never changes the HTTP status: it only fills the `garmin` field.
 
@@ -107,9 +107,9 @@ Compare `garmin.error_at` with `garmin.synced` to know whether the error is stil
 | Message | Meaning |
 |---|---|
 | « La passe a échoué (<exception>). » | The pass failed, for example the mailbox is unreachable. The traceback is in the log. |
-| « Claude n'a pas pu lire un e-mail du coach : <reason>. » | No valid report for an e-mail. The reason: « accès à l'API Claude refusé (clé) », « crédit ou plafond de l'API Claude épuisé », « limite de l'API Claude atteinte », « API Claude injoignable », « erreur de l'API Claude <status> », « refus de Claude », « réponse hors du schéma », « réponse coupée », « aucune réponse finale », « lecture de plus de 5 minutes ». |
+| « Claude n'a pas pu lire un e-mail du coach : <reason>. » | No valid report for an e-mail. The reason: « accès à l'API Claude refusé (clé) », « crédit ou plafond de l'API Claude épuisé », « limite de l'API Claude atteinte », « API Claude injoignable », « erreur de l'API Claude <status> », « refus de Claude », « réponse hors du schéma », « réponse coupée », « aucune réponse finale », « lecture de plus de 5 minutes » (the duration follows `COACHBOX_CLAUDE_TIMEOUT`). |
 | « Le planning est injoignable (<reason>). » | Tempo did not answer. |
-| « Aucune passe terminée depuis plus d'une heure. » | No pass has finished for more than an hour (twice the interval). |
+| « Aucune passe terminée depuis plus d'une heure. » | No pass has finished for more than twice `COACHBOX_POLL_INTERVAL` (here 30 minutes: the duration follows the setting). |
 
 ## Logs
 

@@ -60,7 +60,7 @@ uses it with `COACHBOX_HA_URL` and its Home Assistant token
 
 ## Use
 
-- **Coach's e-mails:** nothing to do. A pass every 30 minutes reads the new ones.
+- **Coach's e-mails:** nothing to do. A pass every `COACHBOX_POLL_INTERVAL` reads the new ones.
 - **Lia and claude.ai:** connect them to `http://<host>:8000/mcp`. The tools:
   [docs/mcp.md](docs/mcp.md).
 - **Monitoring:** probe `http://<host>:8000/health`; it answers 200 when the last pass went

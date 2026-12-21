@@ -23,7 +23,7 @@ COPY --from=build --chown=root:root /app/.venv /app/.venv
 ENV PATH="/app/.venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 USER coachbox
 WORKDIR /tmp
-# GET /health (no token) and the MCP server (only with the secrets coachbox_lia_token and
-# coachbox_claude_token, one per client).
+# GET /health (no token) and the MCP server (only with a secret coachbox_<client>_token per
+# client of COACHBOX_MCP_CLIENTS). COACHBOX_PORT, 8000 by default.
 EXPOSE 8000
 CMD ["python", "-m", "coachbox"]

@@ -51,7 +51,8 @@ from coachbox.tempo import RefusedError, Tempo, TempoUnavailableError
 
 logger = logging.getLogger(__name__)
 LOOKBACK = timedelta(days=14)
-"""E-mails searched: those received during the last 14 days."""
+"""E-mails searched: those received during the last 14 days, by default
+(``COACHBOX_LOOKBACK_DAYS``)."""
 
 
 class Sent(BaseModel):
@@ -331,6 +332,8 @@ def run_once(
     today: date,
     notify: Notify | None = None,
     to_garmin: Sync | None = None,
+    lookback: timedelta = LOOKBACK,
+    instruction: str = coach.INSTRUCTION,
 ) -> str | None:
     """Read the new e-mails with Claude, whose tools write the state and Tempo (stopping at the
     first e-mail it could not read), bring Tempo up to date with what waits, then Garmin with
@@ -340,15 +343,15 @@ def run_once(
     Returns what kept the pass from going through (in French, for ``/health``), None when
     nothing did; a mailbox failure raises."""
     failures: list[str] = []
-    for mail in mailbox.fetch(today - LOOKBACK, today):
+    for mail in mailbox.fetch(today - lookback, today):
         before = State.load(path)
         if mail.id in before.read:
             continue
         try:
             # The Date header is the sender's: never let it reach before the window the mailbox
             # is read on (the server's own dates).
-            week = max(coach.monday(mail.sent), coach.monday(today - LOOKBACK))
-            report = claude.read(Report, coach.INSTRUCTION, coach.prompt(mail), tools(week))
+            week = max(coach.monday(mail.sent), coach.monday(today - lookback))
+            report = claude.read(Report, instruction, coach.prompt(mail), tools(week))
         except ClaudeUnavailableError as exc:
             logger.warning("Claude: %s: the e-mail waits for the next pass", exc)
             state = _told_by_notification(before, path)
@@ -358,7 +361,7 @@ def run_once(
             state.sessions = before.sessions
             state.problems[mail.id] = (
                 f"{_mail(mail)} : Claude n'a pas pu le lire. Il sera relu à la prochaine passe "
-                "(tant qu'il a moins de 14 jours) ; les e-mails suivants attendent."
+                f"(tant qu'il a moins de {lookback.days} jours) ; les e-mails suivants attendent."
             )
             state.save(path)
             failures.append(f"Claude n'a pas pu lire un e-mail du coach : {exc}.")

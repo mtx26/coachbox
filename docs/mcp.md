@@ -1,14 +1,17 @@
 # MCP server
 
-coachbox serves an MCP server on port 8000 (`/mcp`, Streamable HTTP, `Bearer` token):
+coachbox serves an MCP server on `COACHBOX_PORT` (`/mcp`, Streamable HTTP, `Bearer` token) to
+the clients named in `COACHBOX_MCP_CLIENTS`, each with its secret `coachbox_<client>_token`.
+By default:
 
-- to Lia, the household assistant ([maison](https://github.com/mtx26/maison)), with the secret
-  `coachbox_lia_token`;
-- to claude.ai, through the household MCP gate that holds the secret `coachbox_claude_token`.
+- `lia`: Lia, the household assistant ([maison](https://github.com/mtx26/maison)), with the
+  secret `coachbox_lia_token`;
+- `claude`: claude.ai, through the household MCP gate that holds the secret
+  `coachbox_claude_token`.
 
-Both have **the same tools and the same rights** (decision of 21/12, #5). Each client has its
-own token, revocable alone: the two must differ, otherwise the service stops at startup.
-Without either secret, `/mcp` refuses everything; an unknown token gets 401.
+All have **the same tools and the same rights** (decision of 21/12, #5). Each client has its
+own token, revocable alone: two equal tokens stop the service at startup. Without any token,
+`/mcp` refuses everything; an unknown token gets 401.
 
 The server's instructions say it: a coach's session is created by `save_session`, never in
 Tempo directly. The e-mail pass gives Claude the same tools, except `check_mail`
@@ -50,14 +53,16 @@ removed at the next pass.
 
 ### `check_mail`
 
-A pass at once, the same as every 30 minutes (never two at a time). The result gives the number
-of new e-mails read and the sessions. Claude reads each new e-mail (up to 5 minutes each): Lia's
+A pass at once, the same as the regular ones (never two at a time). The result gives the number
+of new e-mails read and the sessions. Claude reads each new e-mail (up to `COACHBOX_CLAUDE_TIMEOUT`
+each): Lia's
 call (120 s by default) may time out before the pass ends, which goes on; `coach_sessions` then
 gives its result.
 
 ## Changes and passes
 
-The `_meta` `lia/changed` of a result says whether the call changed something:
+The `_meta` `lia/changed` of a result says whether the call changed something (Lia's convention;
+other clients ignore it):
 
 - for `save_session` and `delete_session`: the session, even refused by Tempo or waiting for an
   unreachable Tempo. If Claude then fails, Lia therefore does not say « Rien n'a été modifié ;
@@ -65,5 +70,5 @@ The `_meta` `lia/changed` of a result says whether the call changed something:
 - for `check_mail`: what Tempo received.
 
 A change and a pass never run at the same time. A change waits for the end of the pass, up to
-5 minutes per new e-mail (N e-mails: N × 5 minutes at most), plus the sending to Garmin. Lia's
+`COACHBOX_CLAUDE_TIMEOUT` per new e-mail (5 minutes by default), plus the sending to Garmin. Lia's
 call may time out before; the change is then made afterwards, and `coach_sessions` shows it.
