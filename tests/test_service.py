@@ -15,12 +15,12 @@ from typing import Any
 import httpx2
 import pytest
 from fake_claude import FakeClaude, call, calls, error, message, report, saving
-from fake_garmin import FakeGarmin
+from fake_ha import FakeHomeAssistant
 from mcp.server.mcpserver import MCPServer
 
 from coachbox import coach
 from coachbox.claude import Claude
-from coachbox.garmin import LOGIN, Sync
+from coachbox.garmin import SETUP, Sync
 from coachbox.mail import Mail
 from coachbox.notify import Notifier
 from coachbox.server import build
@@ -93,7 +93,8 @@ class Box:
         self.notified: list[str] = []
         self.ha_down = False
         self.failure: str | None = None
-        self.garmin = Sync(FakeGarmin())
+        self.ha = FakeHomeAssistant()
+        self.garmin = Sync(self.ha.client(), timeout=180.0)
 
     def fetch(self, since: date, today: date) -> list[Mail]:
         assert (since, today) == (date(2026, 11, 6), TODAY)
@@ -143,12 +144,6 @@ class Box:
         """A session saved in conversation: its outcome."""
         told = Session.model_validate(fields)
         return self.say(lambda path, tempo: save(path, tempo, TODAY, told, ref))
-
-    def account(self) -> FakeGarmin:
-        """The Garmin account, simulated."""
-        account = self.garmin.account
-        assert isinstance(account, FakeGarmin)
-        return account
 
     def notify(self, message: str) -> None:
         if self.ha_down:
@@ -523,10 +518,10 @@ def test_home_assistant_s_notifier_receives_the_problem() -> None:
         return httpx2.Response(200, json=[])
 
     with httpx2.Client(base_url="http://ha", transport=httpx2.MockTransport(ha)) as http:
-        Notifier(http)("Séance refusée")
+        Notifier(http, "script.notifier_coach")("Séance refusée")
     assert received == [
         (
-            "/api/services/script/notifier",
+            "/api/services/script/notifier_coach",
             {
                 "title": "coachbox",
                 "message": "Séance refusée",
@@ -537,38 +532,35 @@ def test_home_assistant_s_notifier_receives_the_problem() -> None:
     ]
 
 
-def test_garmin_down_never_keeps_a_session_from_tempo(box: Box) -> None:
-    box.account().down = True
+def test_garmin_unreachable_never_keeps_a_session_from_tempo(box: Box) -> None:
+    box.ha.down = True
     box.receive("m1", calls(saving(session("Footing", "2026-11-25"))), report())
     footing_sent = box.run()
     footing = box.ids()["Footing"]
     assert footing_sent == [("create_event", element(footing, "Footing", "2026-11-25"))]
     assert box.failure is None  # /health keeps 200: Garmin has a field of its own
     status = box.garmin.status
-    assert status is not None and status.error is not None and "injoignable" in status.error
-    box.account().down = False
+    assert status is not None and status.error is not None and "Home Assistant" in status.error
+    assert box.notified == []  # it may be back at the next pass
+    box.ha.down = False
     assert box.run() == [] and len(box.claude.asked) == 2  # retried alone
-    assert box.account().calls == [
-        ("upload", "Footing"),
-        ("schedule", 101, "2026-11-25"),
-        ("send",),
-    ]
+    assert box.ha.calls == [("create", "Footing"), ("schedule", 101, "2026-11-25")]
 
 
 def test_a_session_said_in_conversation_reaches_garmin_at_the_next_pass(box: Box) -> None:
     box.tell(session("Côtes", "2026-11-24"))
-    assert box.account().calls == []  # the conversation answers without waiting for Garmin
+    assert box.ha.calls == []  # the conversation answers without waiting for Garmin
     box.run()
-    assert box.account().calls[0] == ("upload", "Côtes")
+    assert box.ha.calls[0] == ("create", "Côtes")
 
 
-def test_a_login_garmin_needs_by_hand_is_notified_once(box: Box) -> None:
-    box.account().refused = True
+def test_a_garmin_integration_needing_its_owner_is_notified_once(box: Box) -> None:
+    box.ha.relogin = True  # Garmin refuses the integration's tokens: re-authenticate in HA
     box.tell(session("Footing", "2026-11-25"))
     for _ in range(3):
         box.run()
-    assert box.notified == [LOGIN] and box.failure is None
-    box.account().refused = False
+    assert box.notified == [SETUP] and box.failure is None
+    box.ha.relogin = False
     box.run()
     assert problems(box) == {} and State.load(box.path).notified == {}
 

@@ -9,7 +9,7 @@ One pass runs every 30 minutes (`python -m coachbox`), or at once when a client 
    each change goes to Tempo at once.
 4. [Report](#report): Claude's final answer, or the e-mail is undone and waits.
 5. [Tempo](tempo.md) is brought up to date with what waits.
-6. [Garmin](garmin.md) is brought up to date, best effort.
+6. [Garmin](garmin.md) is brought up to date through Home Assistant, best effort.
 7. Each new [problem](monitoring.md#problems) is notified once.
 
 ## Mailbox
@@ -107,4 +107,4 @@ coachbox 0.5's state is read as it is: its sessions, without steps, and what Tem
 At the first pass, only a training with its day, time and duration is sent again, fixed. The
 sessions of a state of 0.5 or 0.6 have the origin `coach`.
 
-The Garmin tokens live next to the state, in `/state/garmin` ([Garmin](garmin.md#login)).
+coachbox keeps no Garmin token: Home Assistant does ([Garmin](garmin.md#set-up)).

@@ -14,8 +14,9 @@ and why, in French:
 - a session Tempo refused, with its reason. The problem goes when Tempo accepts it or the coach
   cancels it;
 - a cancellation Tempo refused, with its reason;
-- a login Garmin needs by hand ([Garmin](garmin.md#by-itself)). The problem goes when a login
-  works again.
+- Home Assistant's Garmin integration needing its owner: Garmin account to re-authenticate,
+  or the integration not configured or not loaded ([Garmin](garmin.md#failures)). The problem
+  goes after a pass without it.
 
 A problem with nothing more to do (a session without day, a refused cancellation) stays listed:
 it is notified only once. A past session, not sent by design, is not a problem (the problem of
@@ -27,8 +28,9 @@ came from the coach.
 
 With `COACHBOX_HA_URL` and the secret `coachbox_ha_notify_token` (a long-lived access token of
 Home Assistant), each new problem is sent **once** to Home Assistant's notification gateway,
-the script `script.notifier` (`POST /api/services/script/notifier`, fields `title`
-« coachbox », `message` the reason, `sujet` « coach », `urgence` « important »).
+the service `COACHBOX_HA_NOTIFY_SERVICE`, by default the script `script.notifier` (`POST
+/api/services/script/notifier`, fields `title` « coachbox », `message` the reason, `sujet`
+« coach », `urgence` « important »).
 
 The problems notified are kept in the state (`notified`): no duplicate, even after a restart. A
 new reason for the same problem is notified again. A notification that fails (Home Assistant
@@ -66,7 +68,7 @@ answered. The log has the details.
 |---|---|
 | `status` | `ok` (200) or `error` (503). |
 | `problem` | `null`, or the reason for 503, in French (next table). |
-| `garmin` | `null` without a Garmin account (no secrets, no tokens) and before the first pass. Otherwise an object (below). |
+| `garmin` | `null` when nothing goes to Garmin: no Home Assistant, `COACHBOX_GARMIN=false`, or no Garmin integration loaded at the last pass ([Garmin](garmin.md#without-the-integration)); also before the first pass. Otherwise an object (below). |
 | `garmin.synced` | End of the last pass after which Garmin matched the sessions: nothing left to send. `null` before the first. |
 | `garmin.error` | The last Garmin error, in French, without the session it concerns ([Garmin](garmin.md#failures)). It stays after a later pass succeeds. |
 | `garmin.error_at` | The time of `garmin.error`. |
@@ -93,7 +95,8 @@ secret:
 - one per element sent to Tempo (Tempo's result: `created`, `updated`, `unchanged`,
   `proposed`), and per refusal or wait (the reason);
 - for Garmin: `Garmin: <id> created (workout <n>)`, `updated`, `scheduled on <day>`,
-  `moved to <day>`, `removed`; a warning per failure with its reason (`Garmin: sending <id>
-  (<day>) failed (<reason>)`, `Garmin: removing <id> failed (<reason>)`, `Garmin unavailable
-  (<reason>): …`); `Garmin needs a login by hand: python -m coachbox garmin-login`; once,
-  without an account, `Garmin: no account (…): nothing sent`.
+  `removed`; a warning per failure with Home Assistant's message (`Garmin: sending <id> (<day>)
+  failed (<exception>: <message>)`, `Garmin: removing <id> failed (…)`, `Garmin: Home Assistant
+  unavailable (<reason>): nothing sent`, `Garmin: the integration needs its owner in Home
+  Assistant (…)`); once, without the integration, `Garmin: Home Assistant has no
+  garmin_connect integration loaded: nothing sent`.

@@ -18,24 +18,25 @@ The CI runs the same checks on every push and pull request. The tests call no re
 - the Claude API is simulated: `tests/fake_claude.py` replays tool calls and answers through
   `httpx2.MockTransport`;
 - Tempo's API, the IMAP server and Home Assistant are simulated;
-- the Garmin account is simulated: `tests/fake_garmin.py` takes python-garminconnect's calls,
-  and the login tests replace its `Garmin` class. No test logs in to Garmin.
+- Home Assistant's Garmin Connect integration is simulated: `tests/fake_ha.py` answers
+  `GET /api/config` and the workout services as Home Assistant does, errors included. No test
+  calls Home Assistant or Garmin.
 
 Sessions and e-mails in the tests are invented.
 
 ## Release a version
 
-1. Set the version in `pyproject.toml`, e.g. `version = "0.8.1"`, and run `uv lock`.
+1. Set the version in `pyproject.toml`, e.g. `version = "0.9.1"`, and run `uv lock`.
 2. Merge into `main`.
 3. Tag the merge commit and push the tag:
 
    ```sh
-   git tag v0.8.1
-   git push origin v0.8.1
+   git tag v0.9.1
+   git push origin v0.9.1
    ```
 
 4. The CI checks that the tag matches `pyproject.toml`, then publishes
-   `ghcr.io/mtx26/coachbox:0.8.1` and `latest`.
+   `ghcr.io/mtx26/coachbox:0.9.1` and `latest`.
 
 Do not build the image locally: the CI builds and publishes it.
 

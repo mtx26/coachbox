@@ -16,14 +16,14 @@ import anyio
 import httpx2
 import pytest
 import uvicorn
-from fake_garmin import FakeGarmin
+from fake_ha import FakeHomeAssistant
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from pydantic import ValidationError
 
-from coachbox.__main__ import Settings, account
+from coachbox.__main__ import Settings
 from coachbox.coach import Report
-from coachbox.garmin import LOGIN, Account, Status, Sync
+from coachbox.garmin import SETUP, Status, Sync
 from coachbox.server import Health, app, build
 from coachbox.service import Outcome, Sent, State
 from coachbox.session import Session
@@ -156,26 +156,45 @@ def test_only_a_client_s_token_opens_the_server(tmp_path: Path) -> None:
         assert ask(without, "/mcp", authorization)[0]["status"] == 401
 
 
-def test_settings_refuse_one_token_for_lia_and_claude(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def required(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
+    """The required settings, set (invented)."""
     for name in ("imap_host", "imap_user", "imap_password", "sender", "authserv_id"):
         monkeypatch.setenv(f"COACHBOX_{name.upper()}", "x")
     monkeypatch.setenv("COACHBOX_TEMPO_URL", "http://api:8000")
     monkeypatch.setenv("COACHBOX_TEMPO_TOKEN", "t" * 32)
     monkeypatch.setenv("COACHBOX_ANTHROPIC_API_KEY", "sk-ant-test")
+    return monkeypatch
+
+
+def test_settings_refuse_one_token_for_lia_and_claude(required: pytest.MonkeyPatch) -> None:
+    monkeypatch = required
     # Left in the stack until the e-mails are checked with Claude (#6): ignored.
     monkeypatch.setenv("COACHBOX_VERTEX_PROJECT_ID", "project")
     assert Settings().claude_token is None  # both optional
-    # Garmin: optional too; its tokens next to the state file, in the state volume.
-    assert account(Settings()) == Account(Path("/state/garmin"))
-    monkeypatch.setenv("COACHBOX_GARMIN_EMAIL", " runner@example.org\n")
-    monkeypatch.setenv("COACHBOX_GARMIN_PASSWORD", "s3cret")
-    assert account(Settings()) == Account(Path("/state/garmin"), "runner@example.org", "s3cret")
     assert Settings().claude_model == "claude-sonnet-5-5"
     monkeypatch.setenv("COACHBOX_LIA_TOKEN", TOKEN)
     monkeypatch.setenv("COACHBOX_CLAUDE_TOKEN", CLAUDE)
     Settings()
     monkeypatch.setenv("COACHBOX_CLAUDE_TOKEN", f"{TOKEN}\n")
     with pytest.raises(ValidationError, match="must differ"):
+        Settings()
+
+
+def test_home_assistant_s_settings_have_defaults(required: pytest.MonkeyPatch) -> None:
+    settings = Settings()
+    assert (settings.ha_url, settings.ha_notify_token) == (None, None)  # optional
+    assert (settings.ha_notify_service, settings.ha_timeout) == ("script.notifier", 30.0)
+    assert (settings.garmin, settings.garmin_timeout) == (True, 180.0)
+    required.setenv("COACHBOX_HA_NOTIFY_SERVICE", "script.notifier_coach")
+    required.setenv("COACHBOX_HA_TIMEOUT", "10")
+    required.setenv("COACHBOX_GARMIN", "false")  # never sent, even with the integration
+    required.setenv("COACHBOX_GARMIN_TIMEOUT", "300")
+    settings = Settings()
+    assert (settings.ha_notify_service, settings.ha_timeout) == ("script.notifier_coach", 10.0)
+    assert (settings.garmin, settings.garmin_timeout) == (False, 300.0)
+    required.setenv("COACHBOX_HA_NOTIFY_SERVICE", "notifier")  # <domain>.<service>
+    with pytest.raises(ValidationError, match="ha_notify_service"):
         Settings()
 
 
@@ -205,7 +224,7 @@ def test_health_says_how_garmin_went_without_changing_its_status(tmp_path: Path)
         "error_at": None,
     }
     assert health.garmin is not None
-    health.garmin.failed(LOGIN, datetime(2026, 11, 20, 8, tzinfo=UTC))
+    health.garmin.failed(SETUP, datetime(2026, 11, 20, 8, tzinfo=UTC))
     health.garmin.synced = datetime(2026, 11, 20, 7, 30, tzinfo=UTC)
     sent = ask(guarded, "/health", None, "GET")
     assert sent[0]["status"] == 200
@@ -214,7 +233,7 @@ def test_health_says_how_garmin_went_without_changing_its_status(tmp_path: Path)
         "problem": None,
         "garmin": {
             "synced": "2026-11-20T07:30:00+00:00",
-            "error": LOGIN,
+            "error": SETUP,
             "error_at": "2026-11-20T08:00:00+00:00",
         },
     }
@@ -224,14 +243,14 @@ def test_health_never_tells_a_session_to_anyone(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """/health has no token: a Garmin failure is told there without the session (its title,
-    day or id), which only the log gives."""
-    account = FakeGarmin()
-    to_garmin = Sync(account)
+    day or id) nor what Home Assistant or Garmin answered, which only the log gives."""
+    ha = FakeHomeAssistant()
+    to_garmin = Sync(ha.client(), timeout=180.0)
     state = State(sessions={"0123456789ab": session("Séance secrète", date(2026, 11, 26))})
     health = Health()
     guarded = served(tmp_path / "state.json", health=health)
-    for failing in ({"upload"}, {"delete"}):  # sending, then removing
-        account.failing = failing
+    for failing in ({"create_workout"}, {"delete_workout"}):  # sending, then removing
+        ha.failing = failing
         with caplog.at_level(logging.WARNING):
             to_garmin(state, TODAY, lambda: None)
         health.garmin = to_garmin.status
@@ -242,8 +261,9 @@ def test_health_never_tells_a_session_to_anyone(
         assert sent[0]["status"] == 200 and error.startswith(("Envoi", "Retrait"))
         assert "Séance secrète" not in body and "0123456789ab" not in body
         assert "26/11" not in error and "2026-11-26" not in error and "101" not in error
-        assert "0123456789ab" in caplog.text  # the log says which one
-        account.failing = set()
+        assert "failed" not in body  # Home Assistant's message: "Failed to ...: POST failed"
+        assert "0123456789ab" in caplog.text and "POST failed: 503" in caplog.text  # the log
+        ha.failing = set()
         to_garmin(state, TODAY, lambda: None)  # sent, then removed
         state.sessions.clear()
 

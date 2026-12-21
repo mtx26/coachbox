@@ -18,7 +18,8 @@ The state (a JSON file in the service's volume) keeps:
 - ``problems``: what the coach sent that did not reach the planning, in French for the user
   (each one notified once, ``notified``): an e-mail Claude could not read (until it is read),
   a session without a clear day or week, a session Tempo refused (until it accepts it or the
-  session is removed) or refused to remove, a login Garmin needs by hand (``garmin``).
+  session is removed) or refused to remove, Home Assistant's Garmin integration needing its
+  owner (``garmin``).
 
 Tempo receives what differs: a new or changed element (``create_event``), a removed one
 (``delete_event``). Tempo unavailable: the rest waits for the next pass. A refusal (422) is
@@ -64,7 +65,7 @@ class State(BaseModel):
     garmin: dict[str, Scheduled] = {}
     problems: dict[str, str] = {}
     """By e-mail (``<Message-ID>``) or session (external id): why it is not in the planning;
-    ``garmin``: Garmin needs a login by hand."""
+    ``garmin``: Home Assistant's Garmin integration needs its owner."""
     notified: dict[str, str] = {}
     """The problems already notified, with the reason notified (a new reason is notified)."""
     said: set[str] = set()

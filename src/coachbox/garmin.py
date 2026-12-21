@@ -1,32 +1,26 @@
-"""Garmin Connect, through python-garminconnect 0.3.22 (owner's decision of 21/12, #1): each
-session with its day becomes a running workout of the Garmin library, scheduled on that day in
-the Garmin calendar, then sent to the watch. The library is unofficial (it acts as Garmin's
-mobile app): Garmin may block it for a while, so the sending is best effort and never holds
-back the session's save nor what Tempo receives.
+"""Garmin Connect, through Home Assistant's Garmin Connect integration (owner's decision of
+21/12, #1): each session with its day becomes a Garmin running workout, scheduled on that day in
+the Garmin calendar; Garmin's own calendar sync brings it to the watch. The owner adds their
+Garmin account in Home Assistant, which keeps its tokens and asks for a new login when Garmin
+wants one; coachbox calls the integration's workout services with its Home Assistant token. The
+sending is best effort: it never holds back the session's save nor what Tempo receives.
 
-- ``workout`` maps a structured session (``coachbox.session``, modelled on the library's typed
-  workouts) onto a ``RunningWorkout``; ``day`` is the day it is scheduled on.
-- ``Account`` logs in with the tokens kept in the state volume (``<state dir>/garmin``, written
-  0600 by the library, which refreshes them) and, when they stop working, with the e-mail and
-  password of the Docker secrets, without MFA: no one is there to type a code.
+- ``workout`` maps a structured session (``coachbox.session``, modelled on python-garminconnect's
+  typed workouts, whose JSON the integration takes) onto a ``RunningWorkout``; ``day`` is the day
+  it is scheduled on.
 - ``Sync`` brings Garmin up to date at the end of each pass: the state keeps each session's
   workout and calendar entry (``Scheduled``), so a changed session updates its workout in place
-  and moves it, a removed one is unscheduled and its workout deleted, never a duplicate.
-- ``login`` is ``python -m coachbox garmin-login``, the login by hand (``docker exec -it``): the
-  first one, and any that needs an MFA code. The password and the code are never written.
+  and moves it, a removed one has its workout deleted, never a duplicate.
 """
 
-import getpass
 import itertools
 import logging
 from collections.abc import Callable
-from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any
 
-from garminconnect import Garmin, GarminConnectAuthenticationError, GarminConnectNotFoundError
+import httpx2
 from garminconnect.workout import (
     ConditionType,
     CustomHeartRateTarget,
@@ -50,15 +44,19 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-TOKENS = "garmin_tokens.json"
-"""The library's token file, in the tokens directory."""
+DOMAIN = "garmin_connect"
+"""The integration (cyberjunky/home-assistant-garmin_connect, 3.1.3)."""
 PROBLEM = "garmin"
-"""The key of the login problem in the state's ``problems``."""
-LOGIN = (
-    "Garmin demande une connexion à la main (jetons refusés, ou code MFA) : lancer "
-    "docker exec -it <conteneur coachbox> python -m coachbox garmin-login. Les séances "
-    "partent ensuite à la passe suivante."
+"""The key of the integration's problem in the state's ``problems``."""
+SETUP = (
+    "L'intégration Garmin Connect de Home Assistant demande une action (compte à reconnecter, "
+    "ou intégration non configurée ou non chargée) : Paramètres > Appareils et services > "
+    "Garmin Connect. Les séances partent ensuite vers Garmin à la passe suivante."
 )
+_RELOGIN = ("re-login required", "Not authenticated")
+"""How the integration's error says that Garmin refused its tokens (ha-garmin 0.2.2)."""
+_GONE = "failed: 404"
+"""How the integration's error ends when Garmin has no such workout or calendar entry."""
 
 _STEP_TYPES = {
     "warmup": StepType.WARMUP,
@@ -191,86 +189,25 @@ class Scheduled(BaseModel):
     """The day of ``schedule_id``."""
 
 
-class Api(Protocol):
-    """What coachbox calls on python-garminconnect's ``Garmin`` once logged in."""
+class ServiceError(Exception):
+    """Home Assistant answered a service call with an error: its HTTP status and its message
+    (for the log only: it may quote Garmin)."""
 
-    def upload_running_workout(self, workout: Any) -> dict[str, Any]: ...
-
-    def update_workout(
-        self, workout_id: int | str, workout_json: dict[str, Any] | str
-    ) -> dict[str, Any]: ...
-
-    def delete_workout(self, workout_id: int | str) -> Any: ...
-
-    def schedule_workout(self, workout_id: int | str, date_str: str) -> dict[str, Any]: ...
-
-    def reschedule_workout(self, scheduled_workout_id: int | str, cdate: str) -> Any: ...
-
-    def unschedule_workout(self, scheduled_workout_id: int | str) -> Any: ...
-
-    def send_scheduled_workouts_to_devices(self) -> Any: ...
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(f"HTTP {status}: {message}")
+        self.status, self.message = status, message
 
 
-class Link(Protocol):
-    def configured(self) -> bool: ...
-
-    def connect(self, credentials: bool) -> Api: ...
-
-
-class LoginNeededError(Exception):
-    """Garmin needs a login by hand: no tokens it accepts, and no unattended login (no
-    secrets, a password refused, or an MFA code asked)."""
-
-
-@dataclass
-class Account:
-    """The Garmin account: its tokens directory (in the state volume) and, optionally, its
-    e-mail and password (Docker secrets) to log in again by itself."""
-
-    tokens: Path
-    email: str | None = None
-    password: str | None = None
-
-    def configured(self) -> bool:
-        """Whether coachbox has a way in: the secrets, or tokens from a login by hand."""
-        return bool(self.email and self.password) or (self.tokens / TOKENS).exists()
-
-    def connect(self, credentials: bool) -> Api:
-        """Log in with the tokens and, if they fail and ``credentials``, with the e-mail and
-        password (the library then saves the new tokens). Raises ``LoginNeededError`` when
-        Garmin needs a login by hand; any other exception: Garmin unavailable."""
-        given = (self.email, self.password) if credentials else (None, None)
-        client = Garmin(*given)  # no prompt_mfa: an MFA code asked is an authentication error
-        try:
-            client.login(str(self.tokens))
-        except GarminConnectAuthenticationError as exc:
-            raise LoginNeededError from exc
-        return client
-
-
-def login(
-    account: Account,
-    ask: Callable[[str], str] = input,
-    ask_secret: Callable[[str], str] = getpass.getpass,
-) -> None:
-    """``python -m coachbox garmin-login``: log in by hand, the e-mail and password from the
-    secrets, else asked (the password without echo), the MFA code asked if Garmin wants one.
-    Only the tokens are written, in ``account.tokens``."""
-    email = account.email or ask("Adresse e-mail Garmin : ")
-    password = account.password or ask_secret("Mot de passe Garmin : ")
-    client = Garmin(email, password, prompt_mfa=lambda: ask("Code MFA Garmin : "))
-    try:
-        client.login(str(account.tokens))
-        client.client.dump(str(account.tokens))  # the library ignores a failed write
-    except Exception as exc:
-        raise SystemExit(f"Garmin : échec de la connexion ({type(exc).__name__}).") from exc
-    print(f"Garmin : connecté, jetons enregistrés dans {account.tokens}.")
+class OwnerNeededError(ServiceError):
+    """The integration cannot work until its owner acts in Home Assistant: Home Assistant
+    refused the call with its reason (no account, integration not loaded, several accounts),
+    or Garmin refused the integration's tokens."""
 
 
 @dataclass
 class Status:
     """Garmin's side of the passes, for ``/health``, which anyone may read: its messages never
-    name a session (title, day, id) nor quote Garmin; the log does."""
+    name a session (title, day, id) nor quote Home Assistant or Garmin; the log does."""
 
     synced: datetime | None = None
     """When Garmin last matched the sessions (end of a pass with nothing left to send)."""
@@ -283,158 +220,193 @@ class Status:
 
 
 def _reason(exc: Exception) -> str:
-    """The HTTP status of a failed call, else the exception's name (never its text, which
-    may quote what Garmin answered)."""
+    """The HTTP status of a failed call, else the exception's name (never its text)."""
+    if isinstance(exc, ServiceError):
+        return f"HTTP {exc.status}"
     status = getattr(getattr(exc, "response", None), "status_code", None)
     return f"HTTP {status}" if status else type(exc).__name__
-
-
-def _remove(api: Api, scheduled: Scheduled) -> None:
-    """Unschedule then delete; already gone from Garmin: done."""
-    if scheduled.schedule_id is not None:
-        with suppress(GarminConnectNotFoundError):
-            api.unschedule_workout(scheduled.schedule_id)
-    with suppress(GarminConnectNotFoundError):
-        api.delete_workout(scheduled.workout_id)
 
 
 class Sync:
     """Brings Garmin up to date with the sessions at the end of a pass, best effort."""
 
-    def __init__(self, account: Link) -> None:
-        self.account = account
+    def __init__(self, http: httpx2.Client, timeout: float) -> None:
+        """``http``: a client with Home Assistant's base URL and the ``Authorization`` header
+        (a long-lived access token; the workout services need no administrator). ``timeout``:
+        the seconds a service call may take (``COACHBOX_GARMIN_TIMEOUT``)."""
+        self._http = http
+        self._timeout = timeout
         self.status: Status | None = None
-        """What ``/health`` says of Garmin; None: no account, nothing is sent."""
+        """What ``/health`` says of Garmin; None: no integration loaded, nothing is sent."""
         self._told = False
 
     def __call__(self, state: "State", today: date, save: Callable[[], None]) -> None:
-        """Send what changed since the last pass (``state.garmin``), saving after each answer
-        of Garmin. A session whose day is past is left as it is. Logs in only when something is
-        to be sent: Garmin unavailable, the rest waits for the next pass; a login needed by
-        hand is a problem (``LOGIN``, notified once), and until it is gone only the tokens are
-        tried (no MFA code sent at each pass, no refused password tried again)."""
-        if not self.account.configured():
-            if not self._told:
-                logger.info(
-                    "Garmin: no account (secrets coachbox_garmin_email and "
-                    "coachbox_garmin_password, or tokens from garmin-login): nothing sent"
-                )
-                self._told = True
-            self.status = None
-            return
-        status = self.status = self.status or Status()
-        removed = [
-            ref
-            for ref in state.garmin
-            if (session := state.sessions.get(ref)) is None or day(session) is None
-        ]
-        changed: list[tuple[str, date, RunningWorkout]] = []
-        for ref, session in state.sessions.items():
-            when = day(session)
-            if when is None or when < today:
-                continue
-            made = workout(session)
-            known = state.garmin.get(ref)
-            if known is None or known.workout != made.to_dict() or known.day != when:
-                changed.append((ref, when, made))
-        if not removed and not changed:
-            status.synced = datetime.now(UTC)
-            return
+        """Send what changed since the last pass (``state.garmin``), saving after each answer.
+        A session whose day is past is left as it is. Without the integration in Home
+        Assistant, nothing is sent (said once in the log). Home Assistant or Garmin
+        unavailable: the rest waits for the next pass. An integration that needs its owner is a
+        problem (``SETUP``, notified once) until a pass goes without it."""
         try:
-            api = self.account.connect(credentials=PROBLEM not in state.problems)
-        except LoginNeededError:
-            logger.warning("Garmin needs a login by hand: python -m coachbox garmin-login")
-            state.problems[PROBLEM] = LOGIN
-            save()
-            status.failed(LOGIN, datetime.now(UTC))
-            return
-        except Exception as exc:  # network, Garmin down or blocking: the next pass
-            logger.warning(
-                "Garmin unavailable (%s): the rest waits for the next pass", _reason(exc)
-            )
-            status.failed(
-                f"Garmin est injoignable ({_reason(exc)}) : nouvel essai à la prochaine passe.",
+            loaded = self._loaded()
+        except Exception as exc:  # network, Home Assistant restarting, token refused
+            logger.warning("Garmin: Home Assistant unavailable (%s): nothing sent", _reason(exc))
+            self.status = self.status or Status()
+            self.status.failed(
+                f"Appel à Home Assistant impossible ({_reason(exc)}) : nouvel essai à la "
+                "prochaine passe.",
                 datetime.now(UTC),
             )
             return
-        if state.problems.pop(PROBLEM, None) is not None:
-            save()
-        failures: list[str] = []
-        for ref in removed:
-            try:
-                _remove(api, state.garmin[ref])
-            except Exception as exc:
-                logger.warning("Garmin: removing %s failed (%s)", ref, _reason(exc))
-                failures.append(
-                    f"Retrait d'une séance de Garmin impossible ({_reason(exc)}) : nouvel essai "
-                    "à la prochaine passe ; la séance est dans le journal."
+        if not loaded:
+            if not self._told:
+                logger.info(
+                    "Garmin: Home Assistant has no %s integration loaded: nothing sent", DOMAIN
                 )
-                continue
-            del state.garmin[ref]
-            save()
-            logger.info("Garmin: %s removed", ref)
-        moved = False
-        for ref, when, made in sorted(changed, key=lambda change: change[1]):
-            try:
-                moved |= self._send(api, state, ref, when, made, save)
-            except Exception as exc:
-                logger.warning("Garmin: sending %s (%s) failed (%s)", ref, when, _reason(exc))
-                failures.append(
-                    f"Envoi d'une séance à Garmin impossible ({_reason(exc)}) : nouvel essai à "
-                    "la prochaine passe ; la séance est dans le journal."
-                )
-        if moved:
-            try:
-                api.send_scheduled_workouts_to_devices()
-            except Exception as exc:
-                logger.warning("Garmin: sending to the watch failed (%s)", _reason(exc))
-                failures.append(
-                    f"Envoi des entraînements à la montre impossible ({_reason(exc)}) ; ils sont "
-                    "dans le calendrier Garmin."
-                )
+                self._told = True
+            self.status = None
+            _problem(state, save, None)
+            return
+        self._told = False
+        status = self.status = self.status or Status()
+        try:
+            failures = self._send_all(state, today, save)
+        except OwnerNeededError as exc:
+            logger.warning("Garmin: the integration needs its owner in Home Assistant (%s)", exc)
+            _problem(state, save, SETUP)
+            status.failed(SETUP, datetime.now(UTC))
+            return
+        _problem(state, save, None)
         if failures:
             status.failed(failures[-1], datetime.now(UTC))
         else:
             status.synced = datetime.now(UTC)
 
-    @staticmethod
+    def _send_all(self, state: "State", today: date, save: Callable[[], None]) -> list[str]:
+        """Remove, then create or change; one session's failure never stops the others.
+        Returns the failures, in French; ``OwnerNeededError``: all would fail."""
+        removed = [
+            ref
+            for ref in state.garmin
+            if (session := state.sessions.get(ref)) is None or day(session) is None
+        ]
+        changed: list[tuple[str, date, dict[str, Any]]] = []
+        for ref, session in state.sessions.items():
+            when = day(session)
+            if when is None or when < today:
+                continue
+            built = workout(session).to_dict()
+            known = state.garmin.get(ref)
+            if known is None or known.workout != built or known.day != when:
+                changed.append((ref, when, built))
+        failures: list[str] = []
+        for ref in removed:
+            try:
+                self._done_if_gone("delete_workout", {"workout_id": state.garmin[ref].workout_id})
+            except OwnerNeededError:
+                raise
+            except Exception as exc:
+                logger.warning("Garmin: removing %s failed (%s: %s)", ref, type(exc).__name__, exc)
+                failures.append(
+                    f"Retrait d'une séance de Garmin impossible ({_reason(exc)}) : nouvel essai "
+                    "à la prochaine passe ; la séance est dans le journal."
+                )
+                continue
+            del state.garmin[ref]  # its calendar entries went with it
+            save()
+            logger.info("Garmin: %s removed", ref)
+        for ref, when, built in sorted(changed, key=lambda change: change[1]):
+            try:
+                self._send(state, ref, when, built, save)
+            except OwnerNeededError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Garmin: sending %s (%s) failed (%s: %s)", ref, when, type(exc).__name__, exc
+                )
+                failures.append(
+                    f"Envoi d'une séance à Garmin impossible ({_reason(exc)}) : nouvel essai à "
+                    "la prochaine passe ; la séance est dans le journal."
+                )
+        return failures
+
     def _send(
-        api: Api,
+        self,
         state: "State",
         ref: str,
         when: date,
-        made: RunningWorkout,
+        built: dict[str, Any],
         save: Callable[[], None],
-    ) -> bool:
-        """Create or update the workout of ``ref``, then schedule or move it to ``when``, saving
-        after each step (a failure half-way never uploads it twice). Returns whether the
-        calendar changed."""
-        built = made.to_dict()
+    ) -> None:
+        """Create or update the workout of ``ref``, then schedule it on ``when`` (unscheduled
+        from its former day first), saving after each answer: a failure half-way never creates
+        it twice. Created, then scheduled by a second call: the workout id is saved in
+        between."""
         known = state.garmin.get(ref)
-        moved = False
         if known is None:
-            known = Scheduled(
-                workout_id=api.upload_running_workout(made)["workoutId"], workout=built
-            )
-            state.garmin[ref] = known
+            answer = self._call("create_workout", {"workout": built}, answer=True)
+            known = state.garmin[ref] = Scheduled(workout_id=answer["workout_id"], workout=built)
             save()
             logger.info("Garmin: %s created (workout %d)", ref, known.workout_id)
         elif known.workout != built:
-            api.update_workout(known.workout_id, built)  # in place: its schedules stay valid
-            known.workout = built
-            moved = True
+            self._call("update_workout", {"workout_id": known.workout_id, "workout": built})
+            known.workout = built  # in place: its calendar entries stay
             save()
             logger.info("Garmin: %s updated", ref)
+        if known.schedule_id is not None and known.day != when:
+            self._done_if_gone("unschedule_workout", {"schedule_id": known.schedule_id})
+            known.schedule_id, known.day = None, None
+            save()
         if known.schedule_id is None:
-            scheduled = api.schedule_workout(known.workout_id, when.isoformat())
-            known.schedule_id, known.day = scheduled["workoutScheduleId"], when
-            moved = True
+            answer = self._call(
+                "schedule_workout",
+                {"workout_id": known.workout_id, "date": when.isoformat()},
+                answer=True,
+            )
+            known.schedule_id, known.day = answer["schedule_id"], when
             save()
             logger.info("Garmin: %s scheduled on %s", ref, when)
-        elif known.day != when:
-            api.reschedule_workout(known.schedule_id, when.isoformat())
-            known.day = when
-            moved = True
-            save()
-            logger.info("Garmin: %s moved to %s", ref, when)
-        return moved
+
+    def _loaded(self) -> bool:
+        """Whether Home Assistant has the integration loaded (``/api/config``'s components):
+        it registers its services then, even when its account needs its owner."""
+        response = self._http.get("/api/config")
+        response.raise_for_status()
+        return DOMAIN in response.json()["components"]
+
+    def _call(self, service: str, data: dict[str, Any], answer: bool = False) -> dict[str, Any]:
+        """Call ``garmin_connect.<service>``; ``answer``: return its response. Raises
+        ``OwnerNeededError``, ``ServiceError`` (Home Assistant answered an error) or
+        ``httpx2.HTTPError``."""
+        url = f"/api/services/{DOMAIN}/{service}" + ("?return_response" if answer else "")
+        response = self._http.post(url, json=data, timeout=self._timeout)
+        if response.is_success:
+            return dict(response.json()["service_response"]) if answer else {}
+        try:  # Home Assistant's errors with a reason: {"message": ...}
+            message: str | None = str(response.json()["message"])
+        except (ValueError, KeyError, TypeError):
+            message = None  # a plain 400: no such service, or data its schema refused
+        if message is None:
+            raise ServiceError(response.status_code, response.text)
+        # 400 with a reason: a ServiceValidationError, the integration's account to set up.
+        if response.status_code == 400 or any(text in message for text in _RELOGIN):
+            raise OwnerNeededError(response.status_code, message)
+        raise ServiceError(response.status_code, message)
+
+    def _done_if_gone(self, service: str, data: dict[str, Any]) -> None:
+        """A removal: already gone from Garmin (the owner removed it there) is done."""
+        try:
+            self._call(service, data)
+        except ServiceError as exc:
+            if not exc.message.endswith(_GONE):
+                raise
+
+
+def _problem(state: "State", save: Callable[[], None], message: str | None) -> None:
+    """Set (``message``) or clear the integration's problem, saving when it changes."""
+    if state.problems.get(PROBLEM) == message:
+        return
+    if message is None:
+        del state.problems[PROBLEM]
+    else:
+        state.problems[PROBLEM] = message
+    save()

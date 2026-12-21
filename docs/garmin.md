@@ -1,14 +1,43 @@
 # Garmin
 
-coachbox turns each session into a running workout of Garmin Connect, schedules it on its day
-in the Garmin calendar, then sends the calendar to the watch, where the workout can be followed
-step by step.
+coachbox turns each session into a running workout of Garmin Connect and schedules it on its
+day in the Garmin calendar. Garmin's own calendar sync then brings it to the watch, where the
+workout can be followed step by step.
 
-It uses [python-garminconnect](https://github.com/cyberjunky/python-garminconnect) 0.3.22,
-pinned, with its typed workout models (extra `workout`). It runs inside coachbox, without a
-third party. The library is unofficial: it acts as Garmin's mobile app, and Garmin may block it
-for a while. Sending to Garmin is therefore **best effort**: a Garmin failure never holds back
-the saving of a session nor what Tempo receives.
+coachbox does not log in to Garmin. It goes through the
+[Garmin Connect integration](https://github.com/cyberjunky/home-assistant-garmin_connect) of
+Home Assistant (3.1.3): the owner adds their Garmin account there, and coachbox calls the
+integration's workout services with its Home Assistant token. Sending to Garmin is
+**best effort**: a failure never holds back the saving of a session nor what Tempo receives.
+
+## Set up
+
+1. In Home Assistant, install the integration « Garmin Connect » (HACS), then add the Garmin
+   account: e-mail, password and, when Garmin asks, the MFA code.
+
+   [![Add the Garmin Connect integration to My Home Assistant.](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=garmin_connect)
+
+2. Give coachbox Home Assistant's URL and a long-lived access token
+   ([Configuration](configuration.md)): `COACHBOX_HA_URL` and the secret
+   `coachbox_ha_notify_token`, the same as for the notifications. The token's user needs no
+   administrator rights: the workout services are open to any user. `COACHBOX_GARMIN` stays
+   `true` (the default).
+3. The next pass sends the sessions of today and later. Check `garmin` in `/health`
+   ([Monitoring](monitoring.md#get-health)), then the Garmin calendar and the watch.
+
+Home Assistant keeps the Garmin tokens and refreshes them. When Garmin wants a new login, Home
+Assistant asks its owner to re-authenticate (Settings > Devices & services); coachbox notifies
+it too ([Failures](#failures)).
+
+### Without the integration
+
+At each pass, coachbox asks Home Assistant whether the integration `garmin_connect` is loaded
+(`GET /api/config`, its `components`). When it is not, coachbox sends nothing to Garmin: no
+error, one log line, once, and `"garmin": null` in `/health`. Once the account is added in Home
+Assistant, the next pass sends what waits.
+
+Without `COACHBOX_HA_URL` and the token, or with `COACHBOX_GARMIN=false`, coachbox never asks:
+nothing is sent and `/health` shows `"garmin": null`.
 
 ## When
 
@@ -16,7 +45,7 @@ At the end of each pass, after [Tempo](tempo.md): every 30 minutes, or at once w
 `check_mail`. A session saved or deleted in conversation reaches Garmin at the next pass; the
 conversation never waits for Garmin.
 
-coachbox logs in to Garmin only when there is something to send.
+coachbox calls the workout services only when there is something to send.
 
 ## What is sent
 
@@ -24,6 +53,10 @@ Every session with a day ([below](#the-day-sent-to-garmin)), training or race, w
 today or later. A session whose day is past is neither sent nor changed in Garmin.
 
 ### Workout
+
+The integration takes Garmin's workout JSON. coachbox builds it with the typed workout models of
+[python-garminconnect](https://github.com/cyberjunky/python-garminconnect) 0.3.22 (extra
+`workout`, pinned), used only for these models: `RunningWorkout.to_dict()` is what is sent.
 
 | Session | Garmin workout |
 |---|---|
@@ -54,103 +87,66 @@ the day Tempo placed the session on. The rule is the function `day` in `coachbox
 
 ### To the watch
 
-When a pass created, changed or moved a workout in the calendar, coachbox asks Garmin to send
-the scheduled workouts to the devices (`send_scheduled_workouts_to_devices`).
+The integration has no service to send workouts to a device. A scheduled workout reaches the
+watch through Garmin's calendar sync, like any workout of the Garmin calendar.
 
 ## No duplicates
 
 The state keeps, for each session id (`garmin` in `/state/state.json`): the workout id
 (`workout_id`), the workout last sent, and its calendar entry (`schedule_id`, `day`).
 
-- **New session:** the workout is uploaded, then scheduled on its day.
+- **New session:** the workout is created, then scheduled on its day, by two calls: the
+  workout id is saved in between.
 - **Unchanged session:** nothing is sent.
-- **Changed session:** its workout is replaced in place (same id), then moved if its day
-  changed.
-- **Deleted or cancelled session**, or one that no longer has a day: its calendar entry is
-  removed, then its workout deleted. Already gone from Garmin: done.
+- **Changed session:** its workout is replaced in place (same id, its calendar entry stays);
+  if its day changed, it is unscheduled, then scheduled on the new day.
+- **Deleted or cancelled session**, or one that no longer has a day: its workout is deleted,
+  with its calendar entry.
 
-The state is saved after each answer of Garmin. A failure half-way keeps what was done: the
-next pass goes on from there and never uploads the workout twice.
+What is already gone from Garmin (removed by hand in Garmin Connect) counts as done when
+coachbox unschedules or deletes it.
 
-## Login
-
-coachbox logs in with tokens kept in the state volume: `/state/garmin/garmin_tokens.json`
-(mode 0600, in a 0700 directory), next to the state file and covered by its backup. The library
-writes them and refreshes them by itself.
-
-### First login, by hand
-
-Run in the coachbox container, as its own user (the default of `docker exec`):
-
-```sh
-docker exec -it <container> python -m coachbox garmin-login
-```
-
-- The e-mail and the password come from the secrets `coachbox_garmin_email` and
-  `coachbox_garmin_password` when they are set. Otherwise the command asks
-  « Adresse e-mail Garmin : » and « Mot de passe Garmin : » (without echo).
-- When Garmin wants an MFA code, it asks « Code MFA Garmin : ».
-- It writes only the tokens and prints « Garmin : connecté, jetons enregistrés dans
-  /state/garmin. ». The password and the code are never written to disk or to the logs.
-- On failure it prints « Garmin : échec de la connexion (<exception>). » and exits with
-  status 1.
-
-With valid tokens already there, the command keeps them; it still asks for what the secrets
-do not give.
-
-The next pass sends what waits.
-
-### By itself
-
-When Garmin refuses the tokens and both secrets are set, coachbox logs in again with the e-mail
-and password, and the library saves the new tokens.
-
-No one can type an MFA code during a pass. When Garmin asks for one, refuses the password, or
-there are no secrets, coachbox needs the [login by hand](#first-login-by-hand) again:
-
-- the problem is notified once ([Monitoring](monitoring.md#problems)):
-  « Garmin demande une connexion à la main (jetons refusés, ou code MFA) : lancer docker exec
-  -it <conteneur coachbox> python -m coachbox garmin-login. Les séances partent ensuite à la
-  passe suivante. »;
-- `/health` shows it in `garmin.error`;
-- until a login works again, coachbox tries the tokens alone: Garmin does not send an MFA code
-  every 30 minutes, and a refused password is not tried again.
-
-### Without an account
-
-Without the secrets and without tokens, coachbox sends nothing to Garmin. It logs one line,
-once, and `/health` shows `"garmin": null`.
+The state is saved after each answer. A failure half-way keeps what was done: the next pass
+goes on from there and never creates the workout twice. One case is left: a creation whose
+answer never comes (the call is cut after `COACHBOX_GARMIN_TIMEOUT`, 3 minutes by default) may
+have created the workout, unknown to coachbox, which creates it again at the next pass.
 
 ## Failures
 
-A Garmin failure never blocks the session, Tempo or the HTTP status of `/health`. It fills the
-`garmin` field of `/health` ([Monitoring](monitoring.md#get-health)) and the log; only a login
-needed by hand is notified.
+A failure never blocks the session, Tempo or the HTTP status of `/health`. It fills the
+`garmin` field of `/health` ([Monitoring](monitoring.md#get-health)) and the log. Only an
+integration that needs its owner is notified; a failure that the next pass may not meet is not.
 
 | `garmin.error` | When | Then |
 |---|---|---|
-| « Garmin est injoignable (<reason>) : nouvel essai à la prochaine passe. » | The login failed: network, Garmin down or blocking the client. | Everything waits for the next pass. |
-| « Envoi d'une séance à Garmin impossible (<reason>) : nouvel essai à la prochaine passe ; la séance est dans le journal. » | Garmin refused or failed a call for one session. | The other sessions go on; this one is tried again at the next pass. |
-| « Retrait d'une séance de Garmin impossible (<reason>) : nouvel essai à la prochaine passe ; la séance est dans le journal. » | Removing a workout failed. | Tried again at the next pass. |
-| « Envoi des entraînements à la montre impossible (<reason>) ; ils sont dans le calendrier Garmin. » | The send to the devices failed. | Sent again with the next change. |
-| The login problem above | A login by hand is needed. | [By itself](#by-itself). |
+| « Appel à Home Assistant impossible (<reason>) : nouvel essai à la prochaine passe. » | Home Assistant did not answer, or refused coachbox's token. | Everything waits for the next pass. |
+| « Envoi d'une séance à Garmin impossible (<reason>) : nouvel essai à la prochaine passe ; la séance est dans le journal. » | Garmin, or Home Assistant, failed a call for one session. | The other sessions go on; this one is tried again at the next pass. |
+| « Retrait d'une séance de Garmin impossible (<reason>) : nouvel essai à la prochaine passe ; la séance est dans le journal. » | Deleting a workout failed. | Tried again at the next pass. |
+| « L'intégration Garmin Connect de Home Assistant demande une action (compte à reconnecter, ou intégration non configurée ou non chargée) : Paramètres > Appareils et services > Garmin Connect. Les séances partent ensuite vers Garmin à la passe suivante. » | The integration needs its owner (below). | Notified once ([Monitoring](monitoring.md#problems)); the pass stops sending. The problem goes after a pass without it. |
 
-`<reason>` is the HTTP status (`HTTP 503`), else the name of the exception; never the text
-Garmin answered. `/health` is open to anyone: its messages never name a session (title, day
-or id). The log line of the failure gives the session's id and day
-([Monitoring](monitoring.md#logs)).
+The integration needs its owner when Home Assistant answers:
 
-If Garmin blocks the library durably, the planned fallback is intervals.icu (decision of 21/12,
-#1). It is not implemented.
+- 400 with a reason (a `ServiceValidationError`): no Garmin account configured, the
+  integration not loaded (its login failed when Home Assistant started), or several accounts;
+- 500 whose message says that Garmin refused the integration's tokens (`re-login required`,
+  `Not authenticated`): re-authenticate in Home Assistant.
 
-## Library calls
+`<reason>` is the HTTP status (`HTTP 500`), else the name of the exception; never the message
+of Home Assistant or Garmin. `/health` is open to anyone: its messages never name a session
+(title, day or id). The log line of the failure gives the session's id and day, and Home
+Assistant's message ([Monitoring](monitoring.md#logs)).
 
-| Call | For |
-|---|---|
-| `Garmin(email, password)`, `login(tokenstore)` | The login of a pass: tokens, else the secrets, without MFA. |
-| `Garmin(email, password, prompt_mfa=…)`, `login(tokenstore)`, `client.dump(tokenstore)` | `garmin-login`. |
-| `upload_running_workout` | A new workout (`RunningWorkout`). |
-| `update_workout` | A changed workout, in place. |
-| `schedule_workout`, `reschedule_workout` | Its calendar entry, then its moves. |
-| `unschedule_workout`, `delete_workout` | A removed session. |
-| `send_scheduled_workouts_to_devices` | The calendar to the watch. |
+## Service calls
+
+`POST /api/services/garmin_connect/<service>`, with `?return_response` for an answer:
+
+| Service | Data | For |
+|---|---|---|
+| `create_workout` | `workout` | A new workout; answers `workout_id`. |
+| `schedule_workout` | `workout_id`, `date` | Its calendar entry; answers `schedule_id`. |
+| `update_workout` | `workout_id`, `workout` | A changed workout, in place. |
+| `unschedule_workout` | `schedule_id` | A workout moved to another day. |
+| `delete_workout` | `workout_id` | A removed session, with its calendar entries. |
+
+A call may take a while: the integration calls Garmin, then refreshes its activity data (up to
+60 s) before it answers. coachbox waits up to `COACHBOX_GARMIN_TIMEOUT` (180 s by default).
