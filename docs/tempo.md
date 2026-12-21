@@ -68,4 +68,5 @@ in `COACHBOX_TIMEZONE`; without one, as Tempo's local time. An activity without 
 placed yet.
 
 This needs [Tempo#42](https://github.com/mtx26/Tempo/issues/42): until then, Tempo refuses the
-`source` (422) and coachbox sends Garmin the sessions' own days.
+`source` (422) and coachbox sends Garmin the sessions' own days
+([Garmin](garmin.md#the-day-sent-to-garmin)).

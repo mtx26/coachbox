@@ -365,29 +365,66 @@ def test_garmin_follows_the_day_tempo_placed_the_session_on(passes: Pass) -> Non
     assert passes.run(today=date(2026, 11, 26)) == []
 
 
-def test_until_tempo_says_where_it_placed_them_the_sessions_are_on_their_own_day(
-    passes: Pass, caplog: pytest.LogCaptureFixture
+UNKNOWN = "Garmin: where Tempo placed the sessions is unknown"
+
+
+@pytest.mark.parametrize(
+    ("forbidden", "cause"),
+    [
+        (False, f"RefusedError: {BEFORE_42}"),  # today's Tempo: the source refused
+        (True, "NotAllowedError: Tempo: HTTP 403"),  # the read refused to coachbox's token
+    ],
+)
+def test_until_tempo_42_the_sessions_are_on_their_own_day(
+    passes: Pass, caplog: pytest.LogCaptureFixture, forbidden: bool, cause: str
 ) -> None:
-    """Tempo before Tempo#42 (422), or unreachable: said once in the log per cause, never in
-    ``/health`` nor notified (expected until Tempo#42 is published)."""
+    """Tempo refusing the read (before Tempo#42): said once in the log, never in ``/health``
+    nor notified (expected until Tempo#42 is published)."""
     passes.state.sessions = {"s1": INTERVALS}
+    passes.tempo.forbidden = forbidden
     with caplog.at_level(logging.INFO):
         assert passes.run() == [("create", "Fractionné"), ("schedule", 101, "2026-11-26")]
         assert passes.run() == []
-        passes.tempo.down = True
-        assert passes.run() == []
-        assert passes.run() == []
     assert [r.getMessage() for r in caplog.records if "Tempo" in r.getMessage()] == [
-        f"Garmin: where Tempo placed the sessions is unknown (RefusedError: {BEFORE_42}): "
-        "each on its own day",
-        "Garmin: where Tempo placed the sessions is unknown (TempoUnavailableError: Tempo: "
-        "HTTP 503): each on its own day",
+        f"{UNKNOWN} ({cause}): each on its own day"
     ]
     status = passes.sync.status
     assert status is not None and status.error is None and passes.state.problems == {}
-    passes.tempo.down = False
+    passes.tempo.forbidden = False
     passes.tempo.activities = [activity("s1", utc("2026-11-27T17:00"))]  # Tempo#42 published
     assert passes.run() == [("unschedule", 102), ("schedule", 101, "2026-11-27")]
+
+
+@pytest.mark.parametrize(
+    ("broken", "cause"),
+    [
+        ({"down": True}, "TempoUnavailableError: Tempo: HTTP 503"),
+        (
+            {"activities": [activity("s1") | {"planned_start": "vendredi"}]},
+            "ValueError: Invalid isoformat string: 'vendredi'",
+        ),
+    ],
+)
+def test_tempo_unreachable_or_unreadable_leaves_the_garmin_days_as_they_are(
+    passes: Pass, caplog: pytest.LogCaptureFixture, broken: dict[str, Any], cause: str
+) -> None:
+    """Never back to the coach's day and forth again: a session already in the Garmin calendar
+    keeps its day there, one never scheduled goes on its own day."""
+    passes.state.sessions = {"s1": INTERVALS}
+    passes.tempo.activities = [activity("s1", utc("2026-11-27T17:00"))]
+    passes.run()  # on Tempo's day, the 27th
+    for name, value in broken.items():
+        setattr(passes.tempo, name, value)
+    passes.state.sessions["s2"] = session("Footing", "2026-11-24")
+    with caplog.at_level(logging.INFO):
+        assert passes.run() == [("create", "Footing"), ("schedule", 103, "2026-11-24")]
+        assert passes.run() == []
+    assert [r.getMessage() for r in caplog.records if "Tempo" in r.getMessage()] == [
+        f"{UNKNOWN} ({cause}): Garmin keeps the days it has"
+    ]
+    status = passes.sync.status
+    assert status is not None and status.error is None and passes.state.problems == {}
+    assert passes.state.garmin["s1"].day == date(2026, 11, 27)
 
 
 def test_a_removed_session_has_its_workout_deleted_with_its_calendar_entry(passes: Pass) -> None:

@@ -15,6 +15,11 @@ class TempoUnavailableError(Exception):
     """Tempo did not answer (network, error status): retried at the next pass."""
 
 
+class NotAllowedError(TempoUnavailableError):
+    """Tempo refused the call to coachbox's token (403): a write waits for the next pass, as
+    when Tempo is unavailable."""
+
+
 class RefusedError(Exception):
     """Tempo refused the element (422) with its reason: sending it again would not help."""
 
@@ -40,7 +45,8 @@ class Tempo:
     def placed(self, tz: tzinfo) -> dict[str, date]:
         """The day Tempo placed each of its elements on, by external id (``placements``, in
         Tempo's timezone ``tz``): one call, done and missed elements included (where they were
-        done). Before Tempo#42, Tempo refuses the source (``RefusedError``)."""
+        done). Before Tempo#42, Tempo refuses the source (``RefusedError``) or the read
+        (``NotAllowedError``)."""
         result = self._call("list_activities", {"source": SOURCE, "include_inactive": True})
         return placements(result, tz)
 
@@ -51,6 +57,8 @@ class Tempo:
             raise TempoUnavailableError(f"Tempo: {type(exc).__name__}") from exc
         if response.status_code == 422:  # refused: {"detail": "<reason>"}
             raise RefusedError(str(response.json().get("detail")))
+        if response.status_code == 403:
+            raise NotAllowedError("Tempo: HTTP 403")
         if response.status_code != 200:
             raise TempoUnavailableError(f"Tempo: HTTP {response.status_code}")
         result: dict[str, Any] = response.json()["result"]

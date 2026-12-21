@@ -19,7 +19,8 @@ class FakeTempo:
     """The calls that write, received (``calls``); ``down`` answers 503, ``refused`` 422 (by
     external id, ``*`` for any), ``kept`` a removal Tempo keeps (the user changed it).
     ``activities``: what ``list_activities`` gives (``activity``); None: refused as before
-    Tempo#42. ``reads``: the ``list_activities`` calls."""
+    Tempo#42; ``forbidden``: refused to coachbox's token (403). ``reads``: the
+    ``list_activities`` calls."""
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
@@ -27,6 +28,7 @@ class FakeTempo:
         self.refused: dict[str, str] = {}
         self.kept: set[str] = set()
         self.activities: list[dict[str, Any]] | None = None
+        self.forbidden = False
         self.reads = 0
 
     def client(self) -> httpx2.Client:
@@ -57,6 +59,8 @@ class FakeTempo:
     def _list(self, body: dict[str, Any]) -> httpx2.Response:
         self.reads += 1
         assert body == {"source": "coach", "include_inactive": True}
+        if self.forbidden:
+            return httpx2.Response(403, json={"detail": "token not allowed for this source"})
         if self.activities is None:
             return httpx2.Response(422, json={"detail": BEFORE_42})
         own = [a for a in self.activities if a["source"] == body["source"]]  # Tempo#42's filter

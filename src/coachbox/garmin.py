@@ -40,7 +40,7 @@ from garminconnect.workout import (
 from pydantic import BaseModel
 
 from coachbox.session import Session, Step, minutes
-from coachbox.tempo import Tempo
+from coachbox.tempo import NotAllowedError, RefusedError, Tempo
 
 if TYPE_CHECKING:
     from coachbox.service import State
@@ -279,7 +279,7 @@ class Sync:
             return
         self._told = False
         status = self.status = self.status or Status()
-        placed = self._placed(tempo)
+        placed = self._placed(tempo, state)
         try:
             failures = self._send_all(state, today, save, placed)
         except OwnerNeededError as exc:
@@ -293,22 +293,26 @@ class Sync:
         else:
             status.synced = datetime.now(UTC)
 
-    def _placed(self, tempo: Tempo) -> dict[str, date]:
-        """Where Tempo placed the sessions (``Tempo.placed``). Unknown (before Tempo#42, Tempo
-        unreachable, an answer not understood): none, each session on its own day; expected
-        until Tempo#42 is published, so said once in the log for each cause, never in
-        ``/health`` nor notified."""
+    def _placed(self, tempo: Tempo, state: "State") -> dict[str, date]:
+        """Where Tempo placed the sessions (``Tempo.placed``). Tempo refusing the read (before
+        Tempo#42): none, each session on its own day. Tempo unreachable or its answer not
+        understood: the days the sessions have in Garmin, so that none goes back to its own day
+        and forth again; one never scheduled goes on its own day. Said once in the log for each
+        cause, never in ``/health`` nor notified (expected until Tempo#42 is published)."""
         try:
             placed = tempo.placed(self._tz)
         except Exception as exc:
+            refused = isinstance(exc, RefusedError | NotAllowedError)
             cause = f"{type(exc).__name__}: {exc}"
             if cause != self._unplaced:
+                then = "each on its own day" if refused else "Garmin keeps the days it has"
                 logger.info(
-                    "Garmin: where Tempo placed the sessions is unknown (%s): each on its own day",
-                    cause,
+                    "Garmin: where Tempo placed the sessions is unknown (%s): %s", cause, then
                 )
                 self._unplaced = cause
-            return {}
+            if refused:
+                return {}
+            return {ref: known.day for ref, known in state.garmin.items() if known.day is not None}
         self._unplaced = None
         return placed
 

@@ -92,14 +92,17 @@ unscheduled, then scheduled on the new day.
   With `COACHBOX_COACH_DAYS=fixed`, Tempo places every training on its own day.
 - **A session done or missed** in Tempo stays on the day it was planned.
 - **Fallback: the session's own day** (the suggested day of a flexible one), when Tempo has not
-  placed it (a training « to confirm », without duration), or when Tempo cannot say where it
-  placed the sessions: Tempo unreachable, or refusing the read until
-  [Tempo#42](https://github.com/mtx26/Tempo/issues/42) lets coachbox's token read its own
-  elements. The log says it once per cause; it is neither a `/health` error nor notified.
+  placed it (a training « to confirm », without duration), or when Tempo refuses the read (403
+  or 422) until [Tempo#42](https://github.com/mtx26/Tempo/issues/42) lets coachbox's token
+  read its own elements.
+- **Tempo unreachable, or its answer not understood:** a session already in the Garmin
+  calendar keeps its day there, so that nothing goes back to its own day and forth again; a
+  session never scheduled goes on its own day.
 - **A training known only by its week** has no day of its own: it is not sent.
 
-The rule is the function `day` in `coachbox/garmin.py`; Tempo's answer is read by `placements`
-in `coachbox/tempo.py`.
+When Tempo cannot say where it placed the sessions, the log says it once per cause; it is
+neither a `/health` error nor notified. The rule is the function `day` and `Sync._placed` in
+`coachbox/garmin.py`; Tempo's answer is read by `placements` in `coachbox/tempo.py`.
 
 ### To the watch
 
@@ -133,8 +136,8 @@ have created the workout, unknown to coachbox, which creates it again at the nex
 A failure never blocks the session, Tempo or the HTTP status of `/health`. It fills the
 `garmin` field of `/health` ([Monitoring](monitoring.md#get-health)) and the log. Only an
 integration that needs its owner is notified; a failure that the next pass may not meet is not.
-Tempo unable to say where it placed the sessions is not a failure: the sessions go on their own
-day ([above](#the-day-sent-to-garmin)).
+Tempo unable to say where it placed the sessions is not a failure
+([above](#the-day-sent-to-garmin)).
 
 | `garmin.error` | When | Then |
 |---|---|---|
