@@ -84,9 +84,12 @@ class Settings(BaseSettings):
     ha_notify_token: SecretStr | None = None
     """Docker secret ``coachbox_ha_notify_token``, optional: a long-lived access token of Home
     Assistant (a user without administrator rights is enough)."""
-    ha_notify_service: str = Field("script.notifier", pattern=r"^\w+\.\w+$")
-    """The Home Assistant service that notifies a problem, ``<domain>.<service>``: it takes the
-    fields ``title``, ``message``, ``sujet`` and ``urgence``."""
+    ha_notify_service: str = Field("notify.notify", pattern=r"^notify\.\w+$")
+    """The Home Assistant service that notifies a problem, ``notify.<service>`` (a phone's
+    ``notify.mobile_app_*``, a notification intermediary...), in the format of the Companion
+    App."""
+    ha_notify_title: str = "coachbox"
+    """The title of the notifications."""
     ha_timeout: float = Field(30.0, gt=0)
     """Seconds Home Assistant may take to answer a notification or ``GET /api/config``."""
     garmin: bool = True
@@ -148,7 +151,7 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
                     timeout=settings.ha_timeout,
                 )
             )
-            notify = Notifier(ha, settings.ha_notify_service)
+            notify = Notifier(ha, settings.ha_notify_service, settings.ha_notify_title)
             if settings.garmin:
                 to_garmin = garmin.Sync(ha, settings.garmin_timeout)
 
