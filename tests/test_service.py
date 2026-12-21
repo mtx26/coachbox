@@ -1,5 +1,6 @@
-"""A pass with simulated Gemini answers and a simulated Tempo API: what Tempo receives; a
-session saved or deleted in conversation; the state of coachbox 0.5.0."""
+"""A pass with a simulated Claude (it reads each e-mail and calls coachbox's own MCP tools) and
+a simulated Tempo API: what Tempo receives and what the user is told; a session saved or
+deleted in conversation; what an e-mail may change; the state of coachbox 0.5.0 and 0.6.0."""
 
 import json
 import logging
@@ -9,19 +10,29 @@ import subprocess
 from collections.abc import Callable
 from datetime import date
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import httpx2
 import pytest
-from google.genai import errors
+from fake_claude import FakeClaude, call, calls, error, message, report, saving
+from mcp.server.mcpserver import MCPServer
 
 from coachbox import coach
-from coachbox.coach import Reading
-from coachbox.gemini import Gemini
+from coachbox.claude import Claude
 from coachbox.mail import Mail
 from coachbox.notify import Notifier
-from coachbox.service import Outcome, State, delete, deliver, past, run_once, save
+from coachbox.server import build
+from coachbox.service import (
+    ChangeError,
+    Outcome,
+    Sent,
+    State,
+    delete,
+    deliver,
+    past,
+    run_once,
+    save,
+)
 from coachbox.session import Session
 from coachbox.tempo import Tempo
 
@@ -30,6 +41,7 @@ WEEK = {"window_start": "2026-11-23T00:00", "window_end": "2026-11-30T00:00"}
 
 
 def session(title: str, day: str | None, **fields: Any) -> dict[str, Any]:
+    """A session as the tools take it (invented)."""
     return {
         "kind": "training",
         "title": title,
@@ -37,31 +49,9 @@ def session(title: str, day: str | None, **fields: Any) -> dict[str, Any]:
         "week": None,
         "start_time": None,
         "duration_minutes": None,
+        "blocks": [],
         "notes": "",
-        "replaces": None,
     } | fields
-
-
-def answer(*sessions: dict[str, Any], cancelled: tuple[str, ...] = ()) -> str:
-    return json.dumps({"sessions": list(sessions), "cancelled": list(cancelled)})
-
-
-class Models:
-    """``client.models`` of google-genai: the answers given in turn, the prompts and
-    configurations received."""
-
-    def __init__(self) -> None:
-        self.answers: list[str | Exception] = []
-        self.prompts: list[str] = []
-        self.configs: list[Any] = []
-
-    def generate_content(self, *, model: str, contents: str, config: Any) -> Any:
-        self.prompts.append(contents)
-        self.configs.append(config)
-        given = self.answers.pop(0)
-        if isinstance(given, Exception):
-            raise given
-        return SimpleNamespace(text=given)
 
 
 class Api:
@@ -91,11 +81,11 @@ class Api:
 
 
 class Box:
-    """One coachbox: its mailbox, its Gemini, Tempo and its state file."""
+    """One coachbox: its mailbox, Claude, Tempo and its state file."""
 
     def __init__(self, tmp_path: Path) -> None:
         self.mails: list[Mail] = []
-        self.models = Models()
+        self.claude = FakeClaude()
         self.api = Api()
         self.path = tmp_path / "state.json"
         self.notified: list[str] = []
@@ -107,10 +97,16 @@ class Box:
         return self.mails
 
     def receive(
-        self, id_: str, *answers: str | Exception, text: str = "", subject: str = "Plan"
+        self,
+        id_: str,
+        *answers: httpx2.Response | Exception,
+        text: str = "",
+        subject: str = "Plan",
+        sent: date = TODAY,
     ) -> None:
-        self.mails.append(Mail(id_, TODAY, text, subject))
-        self.models.answers += answers
+        """An e-mail, and Claude's answers when it reads it."""
+        self.mails.append(Mail(id_, sent, text, subject))
+        self.claude.answers += answers
 
     def http(self) -> httpx2.Client:
         return httpx2.Client(
@@ -123,14 +119,14 @@ class Box:
         """One pass; the calls Tempo received during it."""
         before = len(self.api.calls)
         with self.http() as http:
-            self.failure = run_once(
-                self,
-                Gemini(SimpleNamespace(models=self.models), "m"),
-                Tempo(http),
-                self.path,
-                TODAY,
-                self.notify,
-            )
+            tempo = Tempo(http)
+
+            def tools(week: date) -> MCPServer:
+                # As in the process: the pass's own tools change at once (it holds the lock).
+                return build(self.path, lambda work: work(tempo, TODAY), mail_week=week)
+
+            claude = Claude(self.claude.client, "claude-sonnet-5-5")
+            self.failure = run_once(self, claude, tools, tempo, self.path, TODAY, self.notify)
         return self.api.calls[before:]
 
     def say(self, edit: Callable[[Path, Tempo], Outcome]) -> Outcome:
@@ -138,10 +134,19 @@ class Box:
         with self.http() as http:
             return edit(self.path, Tempo(http))
 
+    def tell(self, fields: dict[str, Any], ref: str | None = None) -> Outcome:
+        """A session saved in conversation: its outcome."""
+        told = Session.model_validate(fields)
+        return self.say(lambda path, tempo: save(path, tempo, TODAY, told, ref))
+
     def notify(self, message: str) -> None:
         if self.ha_down:
             raise httpx2.ConnectError("down")
         self.notified.append(message)
+
+    def ids(self) -> dict[str, str]:
+        """The id of each session, by title."""
+        return {s.title: ref for ref, s in State.load(self.path).sessions.items()}
 
 
 @pytest.fixture
@@ -167,347 +172,239 @@ def element(ref: str, title: str, day: str | None, **fields: Any) -> dict[str, A
     )
 
 
-def test_sortie_1h30_is_sent_once_with_its_duration_and_day(box: Box) -> None:
+def results(box: Box, request: int) -> list[dict[str, Any]]:
+    """The tool results Claude received in the request ``request``."""
+    return list(box.claude.asked[request]["messages"][-1]["content"])
+
+
+def test_an_e_mail_is_read_once_and_its_sessions_reach_tempo_at_once(box: Box) -> None:
     box.receive(
         "m1@club.be",
-        answer(session("Sortie", "2026-11-25", duration_minutes=90)),
+        calls(call("coach_sessions")),
+        calls(saving(session("Sortie", "2026-11-25", duration_minutes=90))),
+        report(),
         text="Mercredi : Sortie 1h30",
     )
-    assert box.run() == [
-        ("create_event", element("m1@club.be#1", "Sortie", "2026-11-25", duration_minutes=90))
-    ]
-    assert box.models.prompts[0].startswith("E-mail date: 2026-11-20 (Friday).")
-    assert box.models.prompts[0].endswith("E-mail:\nMercredi : Sortie 1h30")
-    assert box.run() == [] and len(box.models.prompts) == 1  # read once, sent once
+    sent = box.run()
+    ref = box.ids()["Sortie"]
+    assert sent == [("create_event", element(ref, "Sortie", "2026-11-25", duration_minutes=90))]
+    first = box.claude.asked[0]
+    assert first["system"] == coach.INSTRUCTION
+    (prompt,) = first["messages"]
+    assert prompt["content"].startswith("E-mail date: 2026-11-20 (Friday).")
+    assert prompt["content"].endswith("E-mail:\nMercredi : Sortie 1h30")
+    assert json.loads(results(box, 1)[0]["content"][0]["text"]) == {"sessions": []}
+    assert box.run() == [] and len(box.claude.asked) == 3  # read once, sent once
+    assert State.load(box.path).read == ["m1@club.be"] and box.failure is None
 
 
-def test_footing_18h_has_a_suggested_time_and_no_duration(box: Box) -> None:
-    box.receive("m1", answer(session("Footing", "2026-11-24", start_time="18:00")))
-    # No duration: Tempo keeps the session to confirm.
-    assert box.run() == [
-        ("create_event", element("m1#1", "Footing", "2026-11-24", suggested_time="18:00"))
-    ]
-
-
-def test_weekly_plan_1h15_in_the_order_of_the_week(box: Box) -> None:
+def test_a_weekly_plan_saved_in_the_order_of_the_week_keeps_that_order(box: Box) -> None:
     box.receive(
         "plan",
-        answer(
-            session("Sortie longue", "2026-11-29", duration_minutes=85),
-            session("Test VMA", "2026-11-25", notes="RAC : 10'"),
-            session("Endurance", "2026-11-27", duration_minutes=75, notes="1h15'"),
+        calls(
+            saving(session("Test VMA", "2026-11-25", notes="RAC : 10'")),
+            saving(session("Endurance", "2026-11-27", duration_minutes=75, notes="1h15'")),
+            saving(session("Sortie longue", "2026-11-29", duration_minutes=85)),
         ),
+        report(),
     )
-    assert box.run() == [
-        ("create_event", element("plan#2", "Test VMA", "2026-11-25", notes="RAC : 10'")),
+    sent = box.run()
+    vma, endurance, long = (box.ids()[t] for t in ("Test VMA", "Endurance", "Sortie longue"))
+    assert sent == [
+        ("create_event", element(vma, "Test VMA", "2026-11-25", notes="RAC : 10'")),
         (
             "create_event",
             element(
-                "plan#3",
+                endurance,
                 "Endurance",
                 "2026-11-27",
                 notes="1h15'",
                 duration_minutes=75,
-                after=["plan#2"],
+                after=[vma],
             ),
         ),
         (
             "create_event",
             element(
-                "plan#1",
-                "Sortie longue",
-                "2026-11-29",
-                duration_minutes=85,
-                after=["plan#2", "plan#3"],
+                long, "Sortie longue", "2026-11-29", duration_minutes=85, after=[vma, endurance]
             ),
         ),
     ]
 
 
-def test_ambiguous_fields_stay_empty(box: Box) -> None:
+def test_a_correction_replaces_by_its_id_and_a_cancellation_deletes(box: Box) -> None:
     box.receive(
         "m1",
-        answer(session("Footing", "2026-11-25"), session("Fractionné", None)),
-        text="Mercredi footing 40' + 20', et un fractionné un de ces jours",
-    )
-    # Two possible totals: no duration (to confirm); no clear day nor week: not sent.
-    assert box.run() == [("create_event", element("m1#1", "Footing", "2026-11-25"))]
-
-
-def test_a_correction_updates_and_a_cancellation_deletes(box: Box) -> None:
-    box.receive(
-        "m1",
-        answer(
-            session("Footing", "2026-11-25", duration_minutes=45),
-            session("Fractionné", "2026-11-27", duration_minutes=60),
+        calls(
+            saving(session("Footing", "2026-11-25", duration_minutes=45)),
+            saving(session("Fractionné", "2026-11-27", duration_minutes=60)),
         ),
+        report(),
     )
     box.run()
+    footing, intervals = box.ids()["Footing"], box.ids()["Fractionné"]
     box.receive(
         "m2",
-        answer(session("Footing", "2026-11-25", duration_minutes=60, replaces="m1#1")),
+        calls(call("coach_sessions")),
+        calls(saving(session("Footing", "2026-11-25", duration_minutes=60), footing)),
+        report(),
         text="Correction : mercredi, 1h et pas 45'",
     )
     assert box.run() == [
-        ("create_event", element("m1#1", "Footing", "2026-11-25", duration_minutes=60))
+        ("create_event", element(footing, "Footing", "2026-11-25", duration_minutes=60))
     ]
-    assert '"id": "m1#1"' in box.models.prompts[1]  # the sessions already received
-    assert '"blocks"' not in box.models.prompts[1]  # Gemini reads what it can write
-    box.receive("m3", answer(cancelled=("m1#2",)), text="Pas de fractionné vendredi")
-    assert box.run() == [("delete_event", {"source": "coach", "external_id": "m1#2"})]
-
-
-def test_a_resent_plan_updates_in_place_without_duplicates(box: Box) -> None:
-    box.receive(
-        "plan",
-        answer(
-            session("Footing", "2026-11-24", duration_minutes=45),
-            session("Test VMA", "2026-11-26"),
-            session("Sortie longue", "2026-11-29", duration_minutes=90),
-        ),
-    )
-    box.run()
-    box.receive(
-        "plan-v2",
-        answer(
-            session("Footing", "2026-11-24", duration_minutes=45, replaces="plan#1"),  # same
-            session("Test VMA", "2026-11-27", replaces="plan#2"),  # moved to Friday
-            cancelled=("plan#3",),  # no longer in the plan of the week
-        ),
-        text="Plan de la semaine, corrigé",
-    )
-    assert box.run() == [
-        ("delete_event", {"source": "coach", "external_id": "plan#3"}),
-        ("create_event", element("plan#2", "Test VMA", "2026-11-27", after=["plan#1"])),
-    ]
-    assert all(f'"id": "plan#{n}"' in box.models.prompts[1] for n in (1, 2, 3))
-    assert list(State.load(box.path).sessions) == ["plan#1", "plan#2"]
-
-
-def test_a_race_is_fixed_at_its_start_else_on_its_day_to_confirm(box: Box) -> None:
-    box.receive(
-        "m1",
-        answer(
-            session("Cross", "2026-11-27", kind="race", duration_minutes=40),
-            session("Corrida", "2026-11-28", kind="race", start_time="18:30"),
-            session("10 km", "2026-11-29", kind="race", start_time="10:00", duration_minutes=45),
-        ),
-    )
-    race = {"source": "coach", "kind": "race", "notes": "", "scheduling": "fixed"}
-    assert box.run() == [
-        # Without its start or its duration: its day, kept to confirm by Tempo.
-        (
-            "create_event",
-            race
-            | {"external_id": "m1#1", "title": "Cross"}
-            | {"window_start": "2026-11-27T00:00", "window_end": "2026-11-28T00:00"},
-        ),
-        (
-            "create_event",
-            race
-            | {"external_id": "m1#2", "title": "Corrida"}
-            | {"window_start": "2026-11-28T00:00", "window_end": "2026-11-29T00:00"},
-        ),
-        (
-            "create_event",
-            race
-            | {"external_id": "m1#3", "title": "10 km"}
-            | {"start": "2026-11-29T10:00", "duration_minutes": 45},
-        ),
-    ]
-
-
-def test_a_training_without_a_day_is_flexible_in_the_week_stated(
-    box: Box, caplog: pytest.LogCaptureFixture
-) -> None:
-    box.receive(
-        "plan",
-        answer(
-            session("Fractionné", None, week="2026-11-26", start_time="18:00", duration_minutes=60),
-            session("Footing", None, week="2026-11-12"),  # a past week
-            session("Côtes", None),  # no week either
-            session("Cross", None, kind="race", week="2026-11-26"),  # a race needs its day
-        ),
-        text="Semaine du 23/11 : un fractionné à 18h, le jour que tu veux",
-    )
-    with caplog.at_level(logging.WARNING):
-        # No suggested day, hence no suggested time (Tempo takes one only with a day), nor
-        # fixed: its time has no day.
-        assert box.run() == [
-            ("create_event", element("plan#1", "Fractionné", None, duration_minutes=60))
-        ]
-    assert [r.getMessage() for r in caplog.records] == [
-        "coach session without a clear day (or week), not sent: plan"
-    ] * 2
-
-
-def test_gemini_reads_with_the_instruction_and_the_schema(box: Box) -> None:
-    box.receive("m1", answer())
-    box.run()
-    config = box.models.configs[0]
-    assert config.system_instruction == coach.INSTRUCTION
-    assert config.response_mime_type == "application/json"
-    assert config.response_json_schema == Reading.model_json_schema()
-
-
-@pytest.mark.parametrize(
-    "unusable",
-    [
-        errors.ServerError(503, {"error": {"code": 503, "status": "UNAVAILABLE"}}),
-        "",  # declined
-        answer(session("Footing", "2026-02-30")),  # not a real date
-        answer(session("Footing", "2026-11-25", duration_minutes=0)),
-        answer(session("Footing", "2026-11-25", replaces="m0#1")),  # never received
-    ],
-)
-def test_without_a_valid_gemini_answer_the_e_mail_waits(box: Box, unusable: Any) -> None:
-    box.receive("m1", unusable, answer(session("Footing", "2026-11-25")))
-    box.receive("m2", answer(session("Sortie", "2026-11-26")))
-    assert box.run() == [] and State.load(box.path).read == []  # m2 is not read before m1
-    assert [body["external_id"] for _, body in box.run()] == ["m1#1", "m2#1"]
-
-
-def test_without_tempo_the_sessions_wait_and_gemini_is_not_asked_again(box: Box) -> None:
-    box.receive("m1", answer(session("Footing", "2026-11-25")))
-    box.api.down = True
-    assert box.run() == []
-    box.api.down = False
-    assert box.run() == [("create_event", element("m1#1", "Footing", "2026-11-25"))]
-    assert len(box.models.prompts) == 1
-
-
-def test_a_refused_session_is_not_sent_again_nor_followed(box: Box) -> None:
-    box.receive(
-        "m1",
-        answer(session("Footing", "2026-11-24"), session("Sortie", "2026-11-26")),
-    )
-    box.api.refused["m1#1"] = "fenêtre plus courte que la durée"
-    assert box.run() == [("create_event", element("m1#2", "Sortie", "2026-11-26"))]
-    assert box.run() == []
-
-
-def test_a_refused_removal_is_logged_and_not_sent_again(
-    box: Box, caplog: pytest.LogCaptureFixture
-) -> None:
-    box.receive("m1", answer(session("Footing", "2026-11-25")))
-    box.run()
-    box.api.refused["m1#1"] = "élément terminé"
-    box.receive("m2", answer(cancelled=("m1#1",)))
-    with caplog.at_level(logging.WARNING):
-        assert box.run() == []
-    assert "Tempo refused to remove m1#1: élément terminé" in caplog.text
-    box.api.refused.clear()
-    assert box.run() == [] and State.load(box.path).sent == {}
-
-
-def test_a_session_whose_day_is_past_is_not_sent(box: Box) -> None:
-    box.receive("m1", answer(session("Footing", "2026-11-19"), session("Sortie", "2026-11-20")))
-    assert box.run() == [
-        (
-            "create_event",
-            element(
-                "m1#2",
-                "Sortie",
-                "2026-11-20",
-                window_start="2026-11-16T00:00",
-                window_end="2026-11-23T00:00",
-            ),
-        )
-    ]
+    known = json.loads(results(box, 3)[0]["content"][0]["text"])["sessions"]
+    assert [s["id"] for s in known] == [footing, intervals]  # what Claude replaces by id
+    box.receive("m3", calls(call("delete_session", id=intervals)), report())
+    assert box.run() == [("delete_event", {"source": "coach", "external_id": intervals})]
+    assert list(State.load(box.path).sessions) == [footing]  # never duplicated
 
 
 def problems(box: Box) -> dict[str, str]:
     return State.load(box.path).problems
 
 
-def test_an_unread_e_mail_is_a_problem_until_it_is_read(box: Box) -> None:
-    box.receive("m1", "", answer(session("Footing", "2026-11-25")), subject="Semaine 48")
+def test_a_session_without_a_clear_day_is_a_problem(box: Box) -> None:
+    box.receive("m1", calls(saving(session("Footing", "2026-11-25"))), report("Côtes", "Cross"))
     box.run()
-    assert problems(box) == {
-        "m1": "E-mail du coach du 20/11 « Semaine 48 » : Gemini n'a pas pu le lire. Il sera relu "
-        "à la prochaine passe (tant qu'il a moins de 14 jours) ; les e-mails suivants attendent."
+    expected = {
+        f"m1#{n}": f"E-mail du coach du 20/11 « Plan » : la séance « {title} » n'a pas de jour "
+        "clair ; elle n'est pas envoyée au planning."
+        for n, title in ((1, "Côtes"), (2, "Cross"))
     }
+    assert problems(box) == expected
+    assert box.notified == list(expected.values())
+
+
+def in_tempo(box: Box) -> set[str]:
+    """The external ids Tempo has, from the calls it received."""
+    have: set[str] = set()
+    for name, body in box.api.calls:
+        (have.add if name == "create_event" else have.discard)(body["external_id"])
+    return have
+
+
+@pytest.mark.parametrize(
+    ("unusable", "reason"),
+    [
+        (error(529, "overloaded_error"), "erreur de l'API Claude 529"),
+        (message(stop="refusal"), "refus de Claude"),
+        (message({"type": "text", "text": "Fini."}), "réponse hors du schéma"),
+    ],
+)
+def test_without_a_usable_answer_the_e_mail_is_undone_and_waits(
+    box: Box, unusable: httpx2.Response, reason: str
+) -> None:
+    """All or nothing: read again, the e-mail gives its sessions again without their new ids
+    (they were random), so what its failed reading did must not stay."""
+    box.receive("m1", calls(saving(session("Footing", "2026-11-24"))), unusable, subject="S48")
+    box.receive("m2")
+    first = box.run()
+    ((created, body), removed) = first  # sent at once by the tool, then withdrawn
+    assert (created, body["title"]) == ("create_event", "Footing")
+    assert removed == ("delete_event", {"source": "coach", "external_id": body["external_id"]})
+    state = State.load(box.path)
+    assert (state.read, state.sessions, state.sent) == ([], {}, {})
+    assert len(box.claude.asked) == 2  # m2 waits for m1
+    assert problems(box) == {
+        "m1": "E-mail du coach du 20/11 « S48 » : Claude n'a pas pu le lire. Il sera relu à la "
+        "prochaine passe (tant qu'il a moins de 14 jours) ; les e-mails suivants attendent."
+    }
+    assert box.failure == f"Claude n'a pas pu lire un e-mail du coach : {reason}."
+    box.claude.answers += [  # read again from the start: nothing known, nothing given an id
+        calls(call("coach_sessions")),
+        calls(saving(session("Footing", "2026-11-24")), saving(session("Sortie", "2026-11-26"))),
+        report(),
+        calls(saving(session("Côtes", "2026-11-27"))),
+        report(),
+    ]
     box.run()
-    assert problems(box) == {}
+    assert json.loads(results(box, 3)[0]["content"][0]["text"]) == {"sessions": []}
+    state = State.load(box.path)
+    assert (state.read, state.problems) == (["m1", "m2"], {})
+    assert sorted(s.title for s in state.sessions.values()) == ["Côtes", "Footing", "Sortie"]
+    assert in_tempo(box) == set(state.sessions)  # each session once
+    assert box.failure is None
 
 
-def test_a_session_without_a_day_is_a_problem(box: Box) -> None:
+def test_a_failed_reading_gives_tempo_back_what_it_changed_or_deleted(box: Box) -> None:
     box.receive(
         "m1",
-        answer(
-            session("Footing", "2026-11-25"),
-            session("Côtes", None),
-            session("Cross", None, kind="race", week="2026-11-26"),
+        calls(
+            saving(session("Footing", "2026-11-24", duration_minutes=45)),
+            saving(session("Fractionné", "2026-11-26", duration_minutes=60)),
         ),
+        report(),
     )
     box.run()
-    assert problems(box) == {
-        "m1#2": "E-mail du coach du 20/11 « Plan » : la séance « Côtes » n'a ni jour ni semaine "
-        "claire ; elle n'est pas envoyée au planning.",
-        "m1#3": "E-mail du coach du 20/11 « Plan » : la séance « Cross » n'a pas de jour clair ; "
-        "elle n'est pas envoyée au planning.",
-    }
-
-
-def test_a_refusal_is_a_problem_until_the_session_is_accepted_or_removed(box: Box) -> None:
-    box.receive("m1", answer(session("Footing", "2026-11-24"), session("Sortie", "2026-11-26")))
-    box.api.refused["m1#1"] = "fenêtre plus courte que la durée"
-    box.api.refused["m1#2"] = "élément verrouillé"
-    box.run()
-    assert problems(box) == {
-        "m1#1": "Séance du coach « Footing » (24/11) : le planning l'a refusée "
-        "(fenêtre plus courte que la durée).",
-        "m1#2": "Séance du coach « Sortie » (26/11) : le planning l'a refusée "
-        "(élément verrouillé).",
-    }
-    box.api.refused.clear()
+    before = State.load(box.path)
+    footing, intervals = box.ids()["Footing"], box.ids()["Fractionné"]
     box.receive(
         "m2",
-        answer(session("Footing", "2026-11-25", replaces="m1#1"), cancelled=("m1#2",)),
+        calls(
+            saving(session("Footing", "2026-11-24", duration_minutes=90), footing),
+            call("delete_session", id=intervals),
+        ),
+        error(529, "overloaded_error"),
     )
-    box.run()
-    assert problems(box) == {}
-
-
-def test_a_refused_removal_is_a_problem(box: Box) -> None:
-    box.receive("m1", answer(session("Footing", "2026-11-25")))
-    box.run()
-    box.api.refused["m1#1"] = "élément terminé"
-    box.receive("m2", answer(cancelled=("m1#1",)))
-    box.run()
-    assert problems(box) == {
-        "m1#1": "Séance du coach « Footing » : le planning a refusé de la retirer "
-        "(élément terminé)."
-    }
-
-
-def test_a_refused_change_keeps_the_former_version(box: Box) -> None:
-    box.receive("m1", answer(session("Footing", "2026-11-24")))
-    box.run()
-    box.api.refused["m1#1"] = "élément verrouillé"
-    box.receive("m2", answer(session("Footing", "2026-11-25", replaces="m1#1")))
-    box.run()
-    assert problems(box) == {
-        "m1#1": "Séance du coach « Footing » (25/11) : le planning a refusé sa modification "
-        "(élément verrouillé) ; il garde la version d'avant."
-    }
-
-
-def test_a_refused_session_whose_day_is_past_is_no_longer_a_problem(box: Box) -> None:
-    box.receive("m1", answer(session("Footing", "2026-11-24")))
-    box.api.refused["m1#1"] = "fenêtre trop courte"
-    box.run()
-    assert list(problems(box)) == ["m1#1"]
+    assert box.run() == [
+        ("create_event", element(footing, "Footing", "2026-11-24", duration_minutes=90)),
+        ("delete_event", {"source": "coach", "external_id": intervals}),
+        # Given back at the end of the pass.
+        ("create_event", element(footing, "Footing", "2026-11-24", duration_minutes=45)),
+        (
+            "create_event",
+            element(intervals, "Fractionné", "2026-11-26", duration_minutes=60, after=[footing]),
+        ),
+    ]
     state = State.load(box.path)
-    with httpx2.Client(base_url="http://tempo", transport=httpx2.MockTransport(box.api)) as http:
-        deliver(state, Tempo(http), date(2026, 11, 25), lambda: state.save(box.path))
-    assert problems(box) == {}
+    assert (state.sessions, state.sent) == (before.sessions, before.sent)
+    assert in_tempo(box) == {footing, intervals}
+
+
+def test_without_tempo_the_sessions_wait_and_claude_is_not_asked_again(box: Box) -> None:
+    box.receive("m1", calls(saving(session("Footing", "2026-11-25"))), report())
+    box.api.down = True
+    assert box.run() == []
+    assert box.failure == "Le planning est injoignable (Tempo: HTTP 503)."
+    assert "injoignable" in results(box, 1)[0]["content"][0]["text"]  # Claude was told
+    box.api.down = False
+    footing = box.ids()["Footing"]
+    assert box.run() == [("create_event", element(footing, "Footing", "2026-11-25"))]
+    assert len(box.claude.asked) == 2 and box.failure is None
+
+
+def test_what_tempo_refused_in_a_pass_is_notified_once(box: Box) -> None:
+    """Claude is not the user: unlike in a conversation, the user learns of a refusal by a
+    notification, once for each reason."""
+    box.api.refused["*"] = "fenêtre trop courte"
+    box.ha_down = True
+    box.receive("m1", calls(saving(session("Footing", "2026-11-24"))), report())
+    box.run()
+    assert "refusée" in results(box, 1)[0]["content"][0]["text"]  # Claude was told too
+    assert box.notified == []  # Home Assistant down: retried at the next pass
+    box.ha_down = False
+    box.run()
+    box.run()
+    footing = box.ids()["Footing"]
+    assert box.notified == [problems(box)[footing]] and "fenêtre trop courte" in box.notified[0]
+    box.api.refused["*"] = "élément verrouillé"
+    box.receive("m2", calls(saving(session("Footing", "2026-11-25"), footing)), report())
+    box.run()
+    assert len(box.notified) == 2 and "élément verrouillé" in box.notified[1]
+    box.api.refused.clear()
+    box.receive("m3", calls(saving(session("Footing", "2026-11-26"), footing)), report())
+    box.run()
+    assert problems(box) == {} and State.load(box.path).notified == {}
 
 
 def test_a_pass_says_what_kept_it_from_going_through(box: Box) -> None:
-    box.receive("m1", "", answer(session("Footing", "2026-11-25")))
+    box.receive("m1", error(401, "authentication_error"))
     box.run()
-    assert box.failure == "Gemini n'a pas pu lire un e-mail du coach."
+    assert box.failure == (
+        "Claude n'a pas pu lire un e-mail du coach : accès à l'API Claude refusé (clé)."
+    )
+    box.claude.answers += [calls(saving(session("Footing", "2026-11-25"))), report()]
     box.api.down = True
     box.run()
     assert box.failure == "Le planning est injoignable (Tempo: HTTP 503)."
@@ -516,24 +413,95 @@ def test_a_pass_says_what_kept_it_from_going_through(box: Box) -> None:
     assert box.failure is None
 
 
-def test_each_problem_is_notified_once_and_again_with_a_new_reason(box: Box) -> None:
-    box.receive("m1", answer(session("Footing", "2026-11-24")))
-    box.api.refused["m1#1"] = "fenêtre trop courte"
-    box.ha_down = True
-    box.run()
-    assert box.notified == []  # Home Assistant down: retried at the next pass
-    box.ha_down = False
-    box.run()
-    box.run()
-    assert box.notified == [problems(box)["m1#1"]]
-    box.api.refused["m1#1"] = "élément verrouillé"
-    box.receive("m2", answer(session("Footing", "2026-11-25", replaces="m1#1")))
-    box.run()
-    assert len(box.notified) == 2 and "élément verrouillé" in box.notified[1]
+def test_footing_18h_has_a_suggested_time_and_no_duration(box: Box) -> None:
+    saved = box.tell(session("Footing", "2026-11-24", start_time="18:00"))
+    # No duration: Tempo keeps the session to confirm (it refuses a fixed one).
+    assert saved.sent == element(saved.id, "Footing", "2026-11-24", suggested_time="18:00")
+
+
+def test_a_race_is_fixed_at_its_start_else_on_its_day_to_confirm(box: Box) -> None:
+    races = [
+        session("Cross", "2026-11-27", kind="race", duration_minutes=40),
+        session("Corrida", "2026-11-28", kind="race", start_time="18:30"),
+        session("10 km", "2026-11-29", kind="race", start_time="10:00", duration_minutes=45),
+    ]
+    for race in races:
+        box.tell(race)
+    fixed = {"source": "coach", "kind": "race", "notes": "", "scheduling": "fixed"}
+    assert [{k: v for k, v in body.items() if k != "external_id"} for _, body in box.api.calls] == [
+        # Without its start or its duration: its day, kept to confirm by Tempo.
+        fixed
+        | {"title": "Cross"}
+        | {"window_start": "2026-11-27T00:00", "window_end": "2026-11-28T00:00"},
+        fixed
+        | {"title": "Corrida"}
+        | {"window_start": "2026-11-28T00:00", "window_end": "2026-11-29T00:00"},
+        fixed | {"title": "10 km"} | {"start": "2026-11-29T10:00", "duration_minutes": 45},
+    ]
+
+
+def test_a_training_without_a_day_is_flexible_in_the_week_stated(box: Box) -> None:
+    saved = box.tell(
+        session("Fractionné", None, week="2026-11-26", start_time="18:00", duration_minutes=60)
+    )
+    # No suggested day, hence no suggested time (Tempo takes one only with a day), nor fixed:
+    # its time has no day.
+    assert saved.sent == element(saved.id, "Fractionné", None, duration_minutes=60)
+
+
+def test_a_refused_session_is_not_sent_again_nor_followed(box: Box) -> None:
+    box.api.refused["*"] = "fenêtre plus courte que la durée"
+    box.tell(session("Footing", "2026-11-24"))
     box.api.refused.clear()
-    box.receive("m3", answer(session("Footing", "2026-11-26", replaces="m1#1")))
-    box.run()
-    assert State.load(box.path).notified == {}
+    saved = box.tell(session("Sortie", "2026-11-26"))
+    assert box.api.calls == [("create_event", element(saved.id, "Sortie", "2026-11-26"))]
+    assert box.run() == []
+
+
+def test_a_refused_removal_is_logged_and_not_sent_again(
+    box: Box, caplog: pytest.LogCaptureFixture
+) -> None:
+    ref = box.tell(session("Footing", "2026-11-25")).id
+    box.api.refused[ref] = "élément terminé"
+    with caplog.at_level(logging.WARNING):
+        gone = box.say(lambda path, tempo: delete(path, tempo, TODAY, ref))
+    assert f"Tempo refused to remove {ref}: élément terminé" in caplog.text
+    assert gone.problem == (
+        "Séance du coach « Footing » : le planning a refusé de la retirer (élément terminé)."
+    )
+    box.api.refused.clear()
+    assert box.run() == [] and State.load(box.path).sent == {}
+
+
+def test_a_refusal_is_a_problem_until_the_session_is_accepted(box: Box) -> None:
+    box.api.refused["*"] = "élément verrouillé"
+    ref = box.tell(session("Footing", "2026-11-24")).id
+    assert problems(box) == {
+        ref: "Séance du coach « Footing » (24/11) : le planning l'a refusée (élément verrouillé)."
+    }
+    box.api.refused.clear()
+    box.tell(session("Footing", "2026-11-25"), ref)
+    assert problems(box) == {}
+
+
+def test_a_refused_change_keeps_the_former_version(box: Box) -> None:
+    ref = box.tell(session("Footing", "2026-11-24")).id
+    box.api.refused[ref] = "élément verrouillé"
+    box.tell(session("Footing", "2026-11-25"), ref)
+    assert problems(box) == {
+        ref: "Séance du coach « Footing » (25/11) : le planning a refusé sa modification "
+        "(élément verrouillé) ; il garde la version d'avant."
+    }
+
+
+def test_a_refused_session_whose_day_is_past_is_no_longer_a_problem(box: Box) -> None:
+    box.api.refused["*"] = "fenêtre trop courte"
+    ref = box.tell(session("Footing", "2026-11-24")).id
+    assert list(problems(box)) == [ref]
+    state = State.load(box.path)
+    with box.http() as http:
+        deliver(state, Tempo(http), date(2026, 11, 25), lambda: state.save(box.path))
+    assert problems(box) == {}
 
 
 def test_home_assistant_s_notifier_receives_the_problem() -> None:
@@ -687,6 +655,191 @@ def test_a_session_saved_or_deleted_is_a_change_whatever_tempo_did(box: Box) -> 
     refused = box.say(lambda path, tempo: save(path, tempo, TODAY, said("Côtes", "2026-11-25")))
     assert [o.changed for o in (waiting, gone, pending, sent, refused)] == [True] * 5
     assert box.api.calls == [("create_event", element(pending.id, "Footing", "2026-11-24"))]
+
+
+SAID = "Séance dite en conversation : un e-mail du coach ne peut ni la remplacer ni la supprimer."
+EARLIER = (
+    "Séance d'une semaine antérieure à celle de l'e-mail : un e-mail du coach ne peut ni la "
+    "remplacer ni la supprimer."
+)
+
+
+def refusals(box: Box, request: int) -> list[str]:
+    """The refusals among the tool results Claude received in the request ``request``: their
+    reason."""
+    return [
+        re.sub(r"^Error executing tool \w+: ", "", r["content"][0]["text"])
+        for r in results(box, request)
+        if r.get("is_error")
+    ]
+
+
+def test_an_e_mail_never_changes_a_session_said_in_conversation(box: Box) -> None:
+    """An e-mail is data, possibly misread or forged: what the person said stays theirs."""
+    footing = box.tell(session("Footing", "2026-11-24")).id
+    before = State.load(box.path)
+    box.receive(
+        "m1",
+        calls(
+            saving(session("Footing", "2026-11-26"), footing),
+            call("delete_session", id=footing),
+        ),
+        report(),
+    )
+    assert box.run() == []  # Tempo unchanged
+    assert refusals(box, 1) == [SAID, SAID]
+    state = State.load(box.path)
+    assert (state.sessions, state.sent, state.said) == (before.sessions, before.sent, {footing})
+    assert state.read == ["m1"] and box.failure is None  # Claude went on
+
+
+def test_an_e_mail_changes_the_coach_s_sessions_only_from_the_week_it_was_sent(box: Box) -> None:
+    """Sent on Thursday 12/11: the week of Monday 9/11 on, never the history before."""
+    old = Session.model_validate(session("Côtes", "2026-11-06"))
+    last = Session.model_validate(session("Footing", "2026-11-10"))
+    State(
+        sessions={"m0#1": old, "m0#2": last},
+        sent={
+            "m0#1": Sent(element=element("m0#1", "Côtes", "2026-11-06"), known=True),
+            "m0#2": Sent(element=element("m0#2", "Footing", "2026-11-10"), known=True),
+        },
+    ).save(box.path)
+    box.receive(
+        "m1",
+        calls(
+            call("delete_session", id="m0#1"),
+            saving(session("Côtes", "2026-11-24"), "m0#1"),
+            call("delete_session", id="m0#2"),
+        ),
+        report(),
+        sent=date(2026, 11, 12),
+    )
+    assert box.run() == [("delete_event", {"source": "coach", "external_id": "m0#2"})]
+    assert refusals(box, 1) == [EARLIER, EARLIER]
+    state = State.load(box.path)
+    assert state.sessions == {"m0#1": old} and list(state.sent) == ["m0#1"]
+
+
+def test_a_date_written_by_the_sender_never_reaches_before_the_mailbox_window(box: Box) -> None:
+    """The Date header is the sender's: an e-mail claiming 1/10 still changes nothing before the
+    Monday of the window the mailbox is read on (TODAY - LOOKBACK: 6/11, so Monday 2/11)."""
+    old = Session.model_validate(session("Côtes", "2026-10-20"))
+    State(
+        sessions={"m0#1": old},
+        sent={"m0#1": Sent(element=element("m0#1", "Côtes", "2026-10-20"), known=True)},
+    ).save(box.path)
+    box.receive("m1", calls(call("delete_session", id="m0#1")), report(), sent=date(2026, 10, 1))
+    assert box.run() == []
+    assert refusals(box, 1) == [EARLIER]
+    assert State.load(box.path).sessions == {"m0#1": old}
+
+
+MONDAY = date(2026, 11, 16)
+"""The Monday of the week of an e-mail sent on ``TODAY``."""
+
+
+def test_the_week_of_an_e_mail_starts_on_its_monday(box: Box) -> None:
+    sunday = Session.model_validate(session("Côtes", "2026-11-15"))
+    monday = Session.model_validate(session("Footing", "2026-11-16"))
+    State(sessions={"sunday": sunday, "monday": monday}).save(box.path)
+    with pytest.raises(ChangeError, match="antérieure"):
+        box.say(lambda path, tempo: delete(path, tempo, TODAY, "sunday", MONDAY))
+    box.say(lambda path, tempo: delete(path, tempo, TODAY, "monday", MONDAY))
+    weekly = said("Côtes", None, week="2026-11-18")  # a date of the e-mail's week
+    with pytest.raises(ChangeError, match="antérieure"):
+        box.say(lambda path, tempo: save(path, tempo, TODAY, weekly, "sunday", MONDAY))
+    assert State.load(box.path).sessions == {"sunday": sunday}
+
+
+def test_an_e_mail_replaces_and_deletes_the_coach_s_sessions_of_its_week(box: Box) -> None:
+    box.receive(
+        "m1",
+        calls(
+            saving(session("Footing", "2026-11-20")),
+            saving(session("Côtes", None, week="2026-11-18")),
+        ),
+        report(),
+    )
+    box.run()
+    footing, hills = box.ids()["Footing"], box.ids()["Côtes"]
+    box.receive(
+        "m2",
+        calls(
+            saving(session("Footing", "2026-11-21", duration_minutes=40), footing),
+            call("delete_session", id=hills),
+        ),
+        report(),
+    )
+    sent = box.run()
+    assert refusals(box, 3) == []
+    assert [(name, body["external_id"]) for name, body in sent] == [
+        ("create_event", footing),
+        ("delete_event", hills),
+    ]
+    state = State.load(box.path)
+    assert list(state.sessions) == [footing] and state.said == set()  # still the coach's
+
+
+def test_a_coach_s_session_changed_in_conversation_becomes_the_person_s(box: Box) -> None:
+    """Saved in conversation, even unchanged, a session of the coach becomes the person's: the
+    coach's next e-mail cannot undo their edit. Deleted in conversation: gone."""
+    box.receive(
+        "m1",
+        calls(
+            saving(session("Footing", "2026-11-24")),
+            saving(session("Côtes", "2026-11-25")),
+        ),
+        report(),
+    )
+    box.run()
+    footing, hills = box.ids()["Footing"], box.ids()["Côtes"]
+    assert State.load(box.path).said == set()
+    taken = box.tell(session("Footing", "2026-11-24"), footing)
+    assert (taken.changed, taken.tempo) == (True, None)  # nothing new for Tempo
+    assert box.say(lambda path, tempo: delete(path, tempo, TODAY, hills)).tempo == "deleted"
+    assert State.load(box.path).said == {footing}
+    box.receive("m2", calls(call("delete_session", id=footing)), report())
+    assert box.run() == []
+    assert len(refusals(box, 3)) == 1
+    assert list(State.load(box.path).sessions) == [footing]
+
+
+def test_coach_sessions_says_where_each_session_comes_from(box: Box) -> None:
+    box.receive("m1", calls(saving(session("Footing", "2026-11-24"))), report())
+    box.run()
+    box.tell(session("Côtes", "2026-11-25"))
+    box.receive("m2", calls(call("coach_sessions")), report())
+    box.run()
+    listed = json.loads(results(box, 3)[0]["content"][0]["text"])["sessions"]
+    assert [(s["title"], s["origin"]) for s in listed] == [
+        ("Footing", "coach"),
+        ("Côtes", "conversation"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("written", "ref"),
+    [
+        (Path(__file__).with_name("v0.5.0-state.json").read_text(encoding="utf-8"), "m1#3"),
+        (  # as coachbox 0.6.0 wrote it: the steps, no origin
+            json.dumps(
+                {
+                    "sessions": {"0123456789ab": session("Footing", "2026-11-24")},
+                    "sent": {"0123456789ab": {"element": {}, "known": True}},
+                }
+            ),
+            "0123456789ab",
+        ),
+    ],
+)
+def test_the_sessions_of_an_earlier_state_came_from_the_coach_s_e_mails(
+    box: Box, written: str, ref: str
+) -> None:
+    box.path.write_text(written, encoding="utf-8")
+    assert State.load(box.path).said == set()
+    box.receive("m9", calls(call("delete_session", id=ref)), report())
+    assert ("delete_event", {"source": "coach", "external_id": ref}) in box.run()
+    assert refusals(box, 1) == [] and ref not in State.load(box.path).sessions
 
 
 def test_the_state_of_coachbox_0_5_0_is_kept_and_a_timed_training_becomes_fixed(

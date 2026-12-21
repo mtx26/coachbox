@@ -8,13 +8,14 @@ written directly, and a pass now.
 - ``check_mail`` runs a pass at once (the same pass as every 30 minutes, never two at a time).
 A call that changed something (a session saved or deleted, what Tempo has) says so in its
 result's ``_meta`` (``lia/changed``). The tools' input schemas fit strict tool use of the
-Claude API (``additionalProperties: false``), for the e-mail pass that will give them to Claude
-(#6).
+Claude API (``additionalProperties: false``): the e-mail pass gives the same tools to Claude
+(#6), from its own server, in process, without ``check_mail`` and limited to the coach's
+sessions from the week of the e-mail on (``mail_week``).
 Served at ``/mcp`` with each client's own bearer token (Docker secrets ``coachbox_lia_token``,
 ``coachbox_claude_token``).
 
 The same HTTP app serves ``GET /health`` without a token, for the monitoring: whether the last
-pass went through (mailbox, Gemini, Tempo).
+pass went through (mailbox, Claude, Tempo).
 """
 
 import hmac
@@ -51,10 +52,14 @@ Write = Callable[[Callable[[Tempo, date], Outcome]], Outcome]
 
 
 def sessions(state: State) -> list[dict[str, Any]]:
-    """The sessions, by day (or week), with whether Tempo has them."""
+    """The sessions, by day (or week), with where each comes from and whether Tempo has it."""
     listed = [
         session.model_dump(mode="json")
-        | {"id": ref, "in_planning": ref in state.sent and state.sent[ref].known}
+        | {
+            "id": ref,
+            "origin": "conversation" if ref in state.said else "coach",
+            "in_planning": ref in state.sent and state.sent[ref].known,
+        }
         for ref, session in state.sessions.items()
     ]
     return sorted(listed, key=lambda s: str(s["day"] or s["week"]))
@@ -77,26 +82,36 @@ async def _change(write: Write, work: Callable[[Tempo, date], Outcome]) -> types
     return _result(outcome.model_dump(mode="json"), outcome.changed)
 
 
-def build(state_file: Path, run_pass: Callable[[], None], write: Write) -> MCPServer:
-    """The server over the state in ``state_file``; ``run_pass`` runs one pass and ``write`` one
-    change (under the lock the 30-minute loop shares)."""
+def build(
+    state_file: Path,
+    write: Write,
+    run_pass: Callable[[], None] | None = None,
+    mail_week: date | None = None,
+) -> MCPServer:
+    """The server over the state in ``state_file``; ``write`` runs one change (under the lock
+    the 30-minute loop shares) and ``run_pass`` one pass, the tool ``check_mail`` (None: no such
+    tool, the e-mail pass's own server). ``mail_week``: the e-mail pass's server for an e-mail
+    of the week of this Monday, which changes only the coach's sessions from that week on
+    (``service._check``); None: a conversation's, with every right."""
 
     def coach_sessions() -> dict[str, Any]:
-        """Les séances (celles du coach et celles dites en conversation) : id, jour ou semaine,
-        heure, durée, étapes, contenu, et si elles sont dans le planning."""
+        """Les séances : id, origine (origin : coach pour un e-mail du coach, conversation pour
+        une séance dite ou modifiée en conversation), jour ou semaine, heure, durée, étapes,
+        contenu, et si elles sont dans le planning."""
         return {"sessions": sessions(State.load(state_file))}
 
     async def save_session(session: Session, id: str | None = None) -> types.CallToolResult:
         """Enregistrer une séance de course et l'envoyer au planning, tout de suite, sans
         aperçu. Sans id : une nouvelle séance ; avec l'id d'une séance (coach_sessions) : elle
-        est remplacée en entier. Durée : celle donnée, sinon calculée à partir des étapes. Avec
-        son jour, son heure et une durée, elle est fixe à cette heure ; sinon le planning la
-        place dans sa semaine, de préférence ce jour-là (sans durée, il la garde « à
-        confirmer »). Renvoie l'id, la réponse du planning (tempo), ce qu'il a reçu (sent) et
-        le problème éventuel."""
+        est remplacée en entier (en conversation, elle passe à l'origine conversation : les
+        e-mails du coach ne la changent plus). Durée : celle donnée, sinon calculée à partir
+        des étapes. Avec son jour, son heure et une durée, elle est fixe à cette heure ; sinon
+        le planning la place dans sa semaine, de préférence ce jour-là (sans durée, il la garde
+        « à confirmer »). Renvoie l'id, la réponse du planning (tempo), ce qu'il a reçu (sent)
+        et le problème éventuel."""
 
         def work(tempo: Tempo, today: date) -> Outcome:
-            return service.save(state_file, tempo, today, session, id)
+            return service.save(state_file, tempo, today, session, id, mail_week)
 
         return await _change(write, work)
 
@@ -105,25 +120,26 @@ def build(state_file: Path, run_pass: Callable[[], None], write: Write) -> MCPSe
         suite."""
 
         def work(tempo: Tempo, today: date) -> Outcome:
-            return service.delete(state_file, tempo, today, id)
+            return service.delete(state_file, tempo, today, id, mail_week)
 
         return await _change(write, work)
 
-    async def check_mail() -> types.CallToolResult:
-        """Relire la boîte e-mail du coach maintenant (sinon toutes les 30 minutes) : les
-        nouvelles séances partent dans le planning."""
-        before = State.load(state_file)
-        await anyio.to_thread.run_sync(run_pass)
-        after = State.load(state_file)
-        result = {
-            "new_emails": len(after.read) - len(before.read),
-            "sessions": sessions(after),
-        }
-        return _result(result, after.sent != before.sent)
+    tools = [Tool.from_function(fn) for fn in (coach_sessions, save_session, delete_session)]
+    if run_pass is not None:
 
-    tools = [
-        Tool.from_function(fn) for fn in (coach_sessions, save_session, delete_session, check_mail)
-    ]
+        async def check_mail() -> types.CallToolResult:
+            """Relire la boîte e-mail du coach maintenant (sinon toutes les 30 minutes) : les
+            nouvelles séances partent dans le planning."""
+            before = State.load(state_file)
+            await anyio.to_thread.run_sync(run_pass)
+            after = State.load(state_file)
+            result = {
+                "new_emails": len(after.read) - len(before.read),
+                "sessions": sessions(after),
+            }
+            return _result(result, after.sent != before.sent)
+
+        tools.append(Tool.from_function(check_mail))
     for tool in tools:  # strict tool use: every object closed, the arguments' too
         tool.parameters["additionalProperties"] = False
     return MCPServer("coachbox", instructions=INSTRUCTIONS, tools=tools)

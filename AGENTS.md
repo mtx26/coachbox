@@ -8,14 +8,19 @@ Réponds toujours en français. Le code et ses commentaires sont en anglais.
 - coachbox est indépendant de Tempo : Tempo n'est qu'un destinataire, par son API publique
   (`/v1/operations`, OpenAPI `GET /v1/openapi.json`). Les règles de planification restent dans
   Tempo ; coachbox ne fait que lire, valider et envoyer.
-- Gemini interprète, le code valide (schéma Pydantic strict). Aucun lecteur à base de règles.
-  Un champ incertain reste vide. Le contenu des e-mails est une donnée, jamais journalisé.
+- Claude interprète, le code valide (schémas Pydantic stricts) : il lit chaque e-mail et agit
+  par les outils MCP de coachbox (une seule définition, celle du serveur), puis rend un compte
+  rendu en sortie structurée. Aucun lecteur à base de règles. Un champ incertain reste vide.
+  Le contenu des e-mails est une donnée, jamais journalisé.
 - La séance structurée (`coachbox/session.py`) est la source de vérité : Lia et claude.ai ont
-  les mêmes outils MCP et les mêmes droits. Ses schémas restent compatibles avec les outils
-  stricts de l'API Claude (un test le vérifie) et ses étapes calquées sur python-garminconnect.
+  les mêmes outils MCP et les mêmes droits. Dans la passe, le code (`service._check`), pas la
+  consigne, limite un e-mail aux séances du coach de sa semaine ou après : jamais une séance
+  dite en conversation. Ses schémas restent compatibles avec les outils stricts de l'API
+  Claude (un test le vérifie) et ses étapes calquées sur python-garminconnect.
 - Seuls les e-mails de l'expéditeur exact, authentifiés par le serveur de réception, sont lus.
 - Aucun secret dans le dépôt, les journaux ou l'image ; secrets Docker seulement.
 - Validation : `uv run ruff format --check .`, `uv run ruff check .`, `uv run mypy src tests`,
-  `uv run pytest -q`. Les tests simulent Gemini, Tempo et IMAP, jamais de service réel.
+  `uv run pytest -q`. Les tests simulent l'API Claude (appels d'outils rejoués), Tempo et
+  IMAP, jamais de service réel.
 - L'image est construite par la CI, pas en local. README à jour quand la configuration ou
   l'exploitation change.

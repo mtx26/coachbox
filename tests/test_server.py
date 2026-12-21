@@ -20,6 +20,7 @@ from mcp.client.streamable_http import streamable_http_client
 from pydantic import ValidationError
 
 from coachbox.__main__ import Settings
+from coachbox.coach import Report
 from coachbox.server import Health, app, build
 from coachbox.service import Outcome, Sent, State
 from coachbox.session import Session
@@ -75,13 +76,14 @@ def saved(path: Path) -> State:
             "<m1>#1": session("Footing", date(2026, 11, 24)),
         },
         sent={"<m1>#1": Sent(element={"title": "Footing"}, known=True)},
+        said={"<m1>#2"},  # changed in conversation
     )
     state.save(path)
     return state
 
 
 async def call(path: Path, run_pass: Any, tool: str) -> Any:
-    async with Client(build(path, run_pass, unused)) as client:
+    async with Client(build(path, unused, run_pass)) as client:
         return await client.call_tool(tool, {})
 
 
@@ -90,9 +92,9 @@ def test_the_coach_s_sessions_by_day_with_whether_the_planning_has_them(tmp_path
     saved(path)
     result = anyio.run(call, path, lambda: None, "coach_sessions")
     listed = result.structured_content["sessions"]
-    assert [(s["id"], s["title"], s["day"], s["in_planning"]) for s in listed] == [
-        ("<m1>#1", "Footing", "2026-11-24", True),
-        ("<m1>#2", "Fractionné", "2026-11-26", False),
+    assert [(s["id"], s["title"], s["day"], s["origin"], s["in_planning"]) for s in listed] == [
+        ("<m1>#1", "Footing", "2026-11-24", "coach", True),
+        ("<m1>#2", "Fractionné", "2026-11-26", "conversation", False),
     ]
     assert "replaces" not in listed[0]
 
@@ -121,7 +123,7 @@ def test_check_mail_runs_a_pass_and_says_when_the_planning_changed(tmp_path: Pat
 
 
 def served(path: Path, tokens: Mapping[str, str] = TOKENS, health: Health | None = None) -> Any:
-    return app(build(path, lambda: None, unused), tokens, health or Health(), timedelta(minutes=30))
+    return app(build(path, unused, lambda: None), tokens, health or Health(), timedelta(minutes=30))
 
 
 def ask(
@@ -156,8 +158,11 @@ def test_settings_refuse_one_token_for_lia_and_claude(monkeypatch: pytest.Monkey
         monkeypatch.setenv(f"COACHBOX_{name.upper()}", "x")
     monkeypatch.setenv("COACHBOX_TEMPO_URL", "http://api:8000")
     monkeypatch.setenv("COACHBOX_TEMPO_TOKEN", "t" * 32)
+    monkeypatch.setenv("COACHBOX_ANTHROPIC_API_KEY", "sk-ant-test")
+    # Left in the stack until the e-mails are checked with Claude (#6): ignored.
     monkeypatch.setenv("COACHBOX_VERTEX_PROJECT_ID", "project")
     assert Settings().claude_token is None  # both optional
+    assert Settings().claude_model == "claude-sonnet-5-5"
     monkeypatch.setenv("COACHBOX_LIA_TOKEN", TOKEN)
     monkeypatch.setenv("COACHBOX_CLAUDE_TOKEN", CLAUDE)
     Settings()
@@ -252,7 +257,7 @@ def test_a_session_is_saved_changed_and_deleted_directly(tmp_path: Path) -> None
     planning = Planning()
 
     async def use() -> list[Any]:
-        async with Client(build(path, lambda: None, planning.write)) as client:
+        async with Client(build(path, planning.write, lambda: None)) as client:
             created = await client.call_tool("save_session", {"session": FOOTING})
             ref = created.structured_content["id"]
             changed = await client.call_tool(
@@ -292,7 +297,7 @@ def test_a_session_is_saved_changed_and_deleted_directly(tmp_path: Path) -> None
 
 def test_a_session_outside_the_schema_is_refused(tmp_path: Path) -> None:
     async def use() -> Any:
-        async with Client(build(tmp_path / "state.json", lambda: None, unused)) as client:
+        async with Client(build(tmp_path / "state.json", unused, lambda: None)) as client:
             wrong = FOOTING | {"day": None}  # nor week
             return await client.call_tool("save_session", {"session": wrong})
 
@@ -354,16 +359,18 @@ def strict_rules(schema: dict[str, Any]) -> tuple[list[str], int, int]:
 
 
 def test_the_tools_fit_strict_tool_use_of_the_claude_api(tmp_path: Path) -> None:
-    """The e-mail pass will give these tools to Claude with ``strict: true`` (#6): every tool
-    together stays within the limits of one request (24 optional, 16 unions)."""
+    """The e-mail pass gives Claude the same tools with ``strict: true``, all but check_mail (no
+    pass in a pass), and its final report as a structured output: together within the limits of
+    one request (24 optional, 16 unions)."""
 
-    async def schemas() -> dict[str, dict[str, Any]]:
-        async with Client(build(tmp_path / "state.json", lambda: None, unused)) as client:
+    async def schemas(run_pass: Any) -> dict[str, dict[str, Any]]:
+        async with Client(build(tmp_path / "state.json", unused, run_pass)) as client:
             return {t.name: t.input_schema for t in (await client.list_tools()).tools}
 
-    found = anyio.run(schemas)
+    found = anyio.run(schemas, lambda: None)
     assert sorted(found) == ["check_mail", "coach_sessions", "delete_session", "save_session"]
-    checked = [strict_rules(schema) for schema in found.values()]
+    assert sorted(anyio.run(schemas, None)) == ["coach_sessions", "delete_session", "save_session"]
+    checked = [strict_rules(schema) for schema in [*found.values(), Report.model_json_schema()]]
     assert [problem for broken, _, _ in checked for problem in broken] == []
     assert sum(optional for _, optional, _ in checked) <= 24
     assert sum(unions for _, _, unions in checked) <= 16
