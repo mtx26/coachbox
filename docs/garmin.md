@@ -41,7 +41,7 @@ nothing is sent and `/health` shows `"garmin": null`.
 
 ## When
 
-At the end of each pass, after [Tempo](tempo.md): every 30 minutes, or at once with
+At the end of each pass, after [Tempo](tempo.md): every `COACHBOX_POLL_INTERVAL` minutes, or at once with
 `check_mail`. A session saved or deleted in conversation reaches Garmin at the next pass; the
 conversation never waits for Garmin. Each pass first reads, in one call, where Tempo placed the
 sessions ([below](#the-day-sent-to-garmin)).
