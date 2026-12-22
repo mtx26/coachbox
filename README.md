@@ -76,7 +76,7 @@ in Tempo) are in `COACHBOX_LANGUAGE`, French by default. The docs quote the Fren
 
 | Document | Kind | Content |
 |---|---|---|
-| [How it works](docs/how-it-works.md) | Explanation | One pass, as a sequence diagram: the mailbox, Claude and its tools; the state, as a class diagram. |
+| [How it works](docs/how-it-works.md) | Explanation | One pass: the mailbox, Claude and its tools, the state. |
 | [Sessions](docs/sessions.md) | Reference | The structured session and its duration. |
 | [Tempo](docs/tempo.md) | Reference | What Tempo receives, fixed or flexible. |
 | [Garmin](docs/garmin.md) | Reference and how-to | Set up through Home Assistant, the workouts, the day sent, the runs done, failures. |
@@ -85,6 +85,7 @@ in Tempo) are in `COACHBOX_LANGUAGE`, French by default. The docs quote the Fren
 | [Configuration](docs/configuration.md) | Reference | Variables, secrets, files, ports, network. |
 | [Operations](docs/operations.md) | How-to | Deploy, upgrade, read everything again, roll back. |
 | [Development](docs/development.md) | How-to | Run the checks, release, add an e-mail type. |
+| [Software model](docs/model/README.md) | Explanation | UML diagrams of the code, by 4+1 view. |
 
 ## Support
 
