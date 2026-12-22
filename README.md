@@ -76,7 +76,7 @@ in Tempo) are in `COACHBOX_LANGUAGE`, French by default. The docs quote the Fren
 
 | Document | Kind | Content |
 |---|---|---|
-| [How it works](docs/how-it-works.md) | Explanation | One pass: the mailbox, Claude and its tools, the state. |
+| [How it works](docs/how-it-works.md) | Explanation | One pass, as a sequence diagram: the mailbox, Claude and its tools; the state, as a class diagram. |
 | [Sessions](docs/sessions.md) | Reference | The structured session and its duration. |
 | [Tempo](docs/tempo.md) | Reference | What Tempo receives, fixed or flexible. |
 | [Garmin](docs/garmin.md) | Reference and how-to | Set up through Home Assistant, the workouts, the day sent, the runs done, failures. |

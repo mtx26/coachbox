@@ -14,6 +14,97 @@ One pass runs every `COACHBOX_POLL_INTERVAL` (`python -m coachbox`), or at once 
 7. Each new [problem](monitoring.md#problems) is notified once.
 8. The [runs done](garmin.md#runs-done) that Garmin has are linked to their sessions, shown only.
 
+## Sequence of a pass
+
+What `service.run_once` calls, in order; each answer is saved in the [state](#state) at once.
+Tempo is written during the reading, by the tools, because Claude's calls are the same changes
+as in conversation; the end of the pass sends what is still waiting (an undone e-mail, an
+unreachable Tempo). Garmin and the runs run only with Home Assistant and `COACHBOX_GARMIN`, the
+notifications only with phones to notify ([Configuration](configuration.md)).
+
+```mermaid
+sequenceDiagram
+    participant P as service.run_once
+    participant M as mail.Mailbox
+    participant C as claude.Claude
+    participant T as MCP tools (mail_week)
+    participant Tempo as Tempo API
+    participant S as garmin.Sync
+    participant R as runs.Runs
+    participant HA as Home Assistant
+
+    P->>M: fetch(today - lookback, today)
+    M-->>P: the coach's authenticated e-mails, oldest first
+    loop each e-mail not in read
+        P->>C: read(Report, instruction, prompt(mail), tools(week))
+        loop each tool call, until the final answer (at most COACHBOX_CLAUDE_TURNS model calls)
+            alt read the sessions
+                C->>T: coach_sessions()
+                T-->>C: sessions, with id and origin
+            else save a session
+                C->>T: save_session(session, id)
+                opt allowed and the element differs from sent
+                    T->>Tempo: create_event(element)
+                    Tempo-->>T: outcome
+                end
+                T-->>C: Outcome, or the refusal's reason
+            else delete a session
+                C->>T: delete_session(id)
+                opt allowed and Tempo has it
+                    T->>Tempo: delete_event(source, external_id)
+                    Tempo-->>T: outcome
+                end
+                T-->>C: Outcome, or the refusal's reason
+            end
+        end
+        break no valid report
+            C-->>P: ClaudeUnavailableError(reason)
+            Note over P: sessions back to before the e-mail,<br/>problem « unread », the next e-mails wait
+        end
+        C-->>P: Report(unclear)
+        Note over P: e-mail added to read,<br/>each unclear title a problem
+    end
+    loop each element that differs from sent: removed ones, then by day
+        alt session gone and Tempo has it
+            P->>Tempo: delete_event(source, external_id)
+        else session new or changed, day not past
+            P->>Tempo: create_event(element)
+        end
+        Tempo-->>P: outcome, or 422 refused: a problem
+    end
+    opt Garmin through Home Assistant
+        P->>S: to_garmin(state, today, save, tempo)
+        S->>HA: GET /api/config
+        HA-->>S: components
+        opt garmin_connect loaded
+            S->>Tempo: list_activities(source, include_inactive)
+            Tempo-->>S: the day each session is placed on
+            loop each workout to remove, then each session to create or change
+                S->>HA: POST /api/services/garmin_connect/(service)
+                HA-->>S: workout_id or schedule_id, when created or scheduled
+            end
+        end
+    end
+    opt phones to notify
+        loop each new problem, then each problem gone
+            P->>HA: POST /api/services/notify/mobile_app_(device), each phone
+        end
+    end
+    opt Garmin through Home Assistant
+        P->>R: runs(state, today, save)
+        R->>HA: GET /api/states/sensor.garmin_connect_last_activities
+        HA-->>R: last_activities
+        Note over R: link: each session of the last days<br/>to a run of its day
+    end
+```
+
+In the tools, a change is allowed unless `_check` refuses it (a session said in conversation,
+or of an earlier week than the e-mail's) or its day is past: the reason goes back to Claude and
+nothing changes. A Tempo that does not answer (`TempoUnavailableError`) stops the sending;
+the rest waits for the next pass. The Garmin
+services are `delete_workout`, `create_workout`, `update_workout`, `unschedule_workout` and
+`schedule_workout` ([No duplicates](garmin.md#no-duplicates)).
+
 ## Mailbox
 
 IMAP, read only. coachbox reads only the e-mails of the last `COACHBOX_LOOKBACK_DAYS`, of at
@@ -107,6 +198,78 @@ renamed at each step:
 | `garmin` | Per id, the session's Garmin workout and calendar entry ([Garmin](garmin.md#no-duplicates)). |
 | `runs` | Per id, the run of Garmin linked to the session, or `null` when its day passed without one ([Garmin](garmin.md#runs-done)). |
 | `problems`, `notified` | What did not reach the planning, and what was notified ([Monitoring](monitoring.md#problems)). |
+
+The class diagram below shows the Pydantic models of the file (`service.State` and the models it
+holds). One session id is the key of `sessions`, `sent`, `garmin` and `runs`. What Tempo,
+Garmin or the runs have of a session outlives it until the next sending to Tempo, Garmin
+sync or linking of the runs removes it, hence the `0..1` on the session's side. The session's fields are in [Sessions](sessions.md).
+
+```mermaid
+classDiagram
+    direction TB
+    class State {
+        read: list~str~
+        said: set~str~
+        problems: dict~str, str~
+        notified: dict~str, str~
+        load(path)$ State
+        save(path)
+    }
+    class Session {
+        kind: training or race
+        title: str
+        day: date or None
+        week: date or None
+        start_time: time or None
+        duration_minutes: int or None
+        notes: str
+    }
+    class Block {
+        repeat: int
+    }
+    class Step {
+        type: warmup, interval, recovery, rest, cooldown or other
+        seconds: int or None
+        meters: int or None
+        description: str
+    }
+    class Pace {
+        fastest: int
+        slowest: int
+    }
+    class HeartRate {
+        low: int
+        high: int
+    }
+    class Sent {
+        element: dict
+        known: bool
+    }
+    class Scheduled {
+        workout_id: int
+        workout: dict
+        schedule_id: int or None
+        day: date or None
+    }
+    class Run {
+        id: int
+        start: datetime
+        minutes: int
+        km: float or None
+    }
+    State "1" *-- "0..*" Session : sessions by id
+    State "1" *-- "0..*" Sent : sent by id
+    State "1" *-- "0..*" Scheduled : garmin by id
+    State "1" *-- "0..*" Run : runs by id
+    Sent "0..1" -- "0..1" Session : same id
+    Scheduled "0..1" -- "0..1" Session : same id
+    Run "0..1" -- "0..1" Session : same id
+    Session "1" *-- "0..*" Block : blocks
+    Block "1" *-- "1..*" Step : steps
+    Step "1" *-- "0..1" Pace : pace
+    Step "1" *-- "0..1" HeartRate : heart_rate
+    note for State "said: ids of sessions said in conversation<br>problems: by Message-ID, Message-ID and number,<br>session id, or garmin<br>runs: an id maps to null when its day passed without a run"
+```
 
 coachbox 0.5's state is read as it is: its sessions, without steps, and what Tempo received.
 At the first pass, only a training with its day, time and duration is sent again, fixed. The
