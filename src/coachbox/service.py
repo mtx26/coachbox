@@ -21,8 +21,10 @@ The state (a JSON file in the service's volume) keeps:
 - ``problems``: what the coach sent that did not reach the planning, for the user
   (``coachbox.texts``; each one notified once, ``notified``, its notification cleared once it
   is gone): an e-mail Claude could not read (until it is read), a session without a clear day
-  or week, a session Tempo refused (until it accepts it or the session is removed) or refused
-  to remove, Home Assistant's Garmin integration needing its owner (``garmin``).
+  or week (both until their e-mail leaves the mailbox window, never read again), a session
+  Tempo refused (until it accepts it or the session is removed) or refused to remove
+  (``unremoved``), each until its day is past, Home Assistant's Garmin integration needing its
+  owner (``garmin``).
 
 Tempo receives what differs: a new or changed element (``create_event``; a change of
 ``COACHBOX_COACH_DAYS``, ``COACHBOX_LANGUAGE`` or ``COACHBOX_DISTANCE_UNIT`` changes it too),
@@ -79,6 +81,9 @@ class State(BaseModel):
     ``garmin``: Home Assistant's Garmin integration needs its owner."""
     notified: dict[str, str] = {}
     """The problems already notified, with the reason notified (a new reason is notified)."""
+    unremoved: dict[str, date] = {}
+    """The sessions deleted that Tempo refused to remove, with their day: their problem goes
+    once it is past."""
     said: set[str] = set()
     """The sessions said in conversation; the others, all those of coachbox 0.5 and 0.6
     included, come from the coach's e-mails."""
@@ -145,7 +150,12 @@ def deliver(state: State, tempo: Tempo, today: date, save: Callable[[], None]) -
                 logger.warning("Tempo refused to remove %s: %s", ref, exc)
                 title = state.sent[ref].element.get("title")
                 state.problems[ref] = texts.REFUSED_REMOVAL(title=title, reason=exc)
+                state.unremoved[ref] = coach.last_day(state.sent[ref].element)
         del state.sent[ref]
+        save()
+    for ref in [ref for ref, day in state.unremoved.items() if day < today]:
+        del state.unremoved[ref]
+        state.problems.pop(ref, None)
         save()
     dated = sorted((s.day, ref) for ref, s in state.sessions.items() if s.day is not None)
     weekly = [(s.week, ref) for ref, s in state.sessions.items() if s.day is None and s.week]
@@ -217,12 +227,12 @@ def save(
 ) -> Outcome:
     """Save ``session`` (new, or replacing the session ``ref`` whole) and send it to Tempo at
     once, without preview (owner's decision of 21/12, #5). Raises ``ChangeError`` for a
-    session the change may not touch (``_check``) or whose day (or week) is past: it would
-    never reach the planning. Saved in conversation (``mail_week`` None), the session becomes
+    session the change may not touch (``_check``) or whose new day (or week) is past: it
+    would never reach the planning. Saved in conversation (``mail_week`` None), the session becomes
     the person's (``said``), even a coach's: the coach's next e-mail cannot undo their edit."""
     state = State.load(path)
     if ref is not None:
-        _check(state, ref, mail_week)
+        _check(state, ref, mail_week, today)
     if past(session, today):
         raise ChangeError(texts.PAST())
     ref = ref or uuid.uuid4().hex[:12]
@@ -239,27 +249,30 @@ def delete(
     """Delete the session ``ref`` and remove it from Tempo at once (``ChangeError``: a session
     the change may not touch, ``_check``)."""
     state = State.load(path)
-    _check(state, ref, mail_week)
+    _check(state, ref, mail_week, today)
     del state.sessions[ref]
     state.said.discard(ref)
     return _deliver_now(state, path, tempo, today, ref, changed=True)
 
 
-def _check(state: State, ref: str, mail_week: date | None) -> None:
-    """Raise ``ChangeError`` unless ``ref`` is known and, for the e-mail pass (``mail_week``:
-    the Monday of the week of the e-mail it reads), a coach's session of that week or later.
-    An e-mail is data, possibly misread or forged: it never changes what the person said in
-    conversation, nor the history (an earlier week) that a removal would take from Tempo."""
+def _check(state: State, ref: str, mail_week: date | None, today: date) -> None:
+    """Raise ``ChangeError`` unless ``ref`` is known, for the e-mail pass (``mail_week``: the
+    Monday of the week of the e-mail it reads) a coach's session of that week or later, and,
+    whoever asks, not past: a past session stays in Tempo's history, with its run, neither
+    deleted nor moved. An e-mail is data, possibly misread or forged: it never changes what the
+    person said in conversation, nor the history (an earlier week) that a removal would take
+    from Tempo."""
     known = state.sessions.get(ref)
     if known is None:
         raise ChangeError(texts.UNKNOWN(ref=ref))
-    if mail_week is None:  # a conversation: every right
-        return
-    if ref in state.said:
-        raise ChangeError(texts.SAID())
-    when = known.day or known.week
-    if when is None or when < mail_week:
-        raise ChangeError(texts.EARLIER_WEEK())
+    if mail_week is not None:
+        if ref in state.said:
+            raise ChangeError(texts.SAID())
+        when = known.day or known.week
+        if when is None or when < mail_week:
+            raise ChangeError(texts.EARLIER_WEEK())
+    if past(known, today):
+        raise ChangeError(texts.PAST_KEPT())
 
 
 def _deliver_now(
@@ -342,7 +355,8 @@ def run_once(
     from that week on (``_check``). Returns what kept the pass from going through (for
     ``/health``), None when nothing did; a mailbox failure raises."""
     failures: list[str] = []
-    for mail in mailbox.fetch(today - lookback, today):
+    mails = mailbox.fetch(today - lookback, today)
+    for mail in mails:
         before = State.load(path)
         if mail.id in before.read:
             continue
@@ -374,6 +388,8 @@ def run_once(
             len(report.unclear),
         )
     state = State.load(path)
+    _forget_mails_out_of(state, {mail.id for mail in mails})
+    state.save(path)
     try:
         deliver(state, tempo, today, lambda: state.save(path))
     except TempoUnavailableError as exc:
@@ -387,6 +403,17 @@ def run_once(
     if runs is not None:  # last: shown only, nothing waits for it
         runs(state, today, lambda: state.save(path))
     return " ".join(failures) or None
+
+
+def _forget_mails_out_of(state: State, window: set[str]) -> None:
+    """Drop the problems of the e-mails no longer in ``window`` (the ids fetched): never read
+    again, they leave nothing to do. An e-mail's problem is keyed by its id, or its id and
+    ``#<number>``; the others are a session's (its id) or Garmin's."""
+    for key in list(state.problems):
+        if key in state.sessions or key in state.unremoved or key == garmin.PROBLEM:
+            continue
+        if key not in window and key.rpartition("#")[0] not in window:
+            del state.problems[key]
 
 
 def _told_by_notification(before: State, path: Path) -> State:

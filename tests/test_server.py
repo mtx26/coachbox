@@ -73,6 +73,10 @@ def unused(work: Callable[[Tempo, date], Outcome]) -> Outcome:
     raise AssertionError("no change expected")
 
 
+def no_pass() -> tuple[State, State]:
+    raise AssertionError("no pass expected")
+
+
 def saved(path: Path) -> State:
     state = State(
         read=["<m1>"],
@@ -95,7 +99,7 @@ async def call(path: Path, run_pass: Any, tool: str) -> Any:
 def test_the_coach_s_sessions_by_day_with_whether_the_planning_has_them(tmp_path: Path) -> None:
     path = tmp_path / "state.json"
     saved(path)
-    result = anyio.run(call, path, lambda: None, "coach_sessions")
+    result = anyio.run(call, path, no_pass, "coach_sessions")
     listed = result.structured_content["sessions"]
     assert [(s["id"], s["title"], s["day"], s["origin"], s["in_planning"]) for s in listed] == [
         ("<m1>#1", "Footing", "2026-11-24", "coach", True),
@@ -109,12 +113,14 @@ def test_check_mail_runs_a_pass_and_says_when_the_planning_changed(tmp_path: Pat
     state = saved(path)
     passes: list[int] = []
 
-    def run_pass() -> None:  # a new e-mail read, its session sent to Tempo
+    def run_pass() -> tuple[State, State]:  # a new e-mail read, its session sent to Tempo
         passes.append(1)
+        before = State.load(path)
         state.read.append("<m2>")
         state.sessions["<m2>#1"] = session("Sortie longue", None, week=date(2026, 11, 23))
         state.sent["<m2>#1"] = Sent(element={"title": "Sortie longue"}, known=True)
         state.save(path)
+        return before, State.load(path)
 
     result = anyio.run(call, path, run_pass, "check_mail")
     assert passes == [1]
@@ -122,13 +128,44 @@ def test_check_mail_runs_a_pass_and_says_when_the_planning_changed(tmp_path: Pat
     assert len(result.structured_content["sessions"]) == 3
     assert result.meta["lia/changed"] is True
 
-    again = anyio.run(call, path, lambda: None, "check_mail")  # nothing new
+    again = anyio.run(call, path, lambda: (State.load(path), State.load(path)), "check_mail")
     assert again.structured_content["new_emails"] == 0
     assert again.meta["lia/changed"] is False
 
 
+def test_check_mail_never_takes_as_its_own_the_regular_pass_it_waited_for(tmp_path: Path) -> None:
+    """One pass at a time (the lock of ``__main__``): check_mail asked during a regular pass
+    waits for it; what that pass read and sent is not check_mail's."""
+    path = tmp_path / "state.json"
+    state = saved(path)
+    lock = threading.Lock()
+    running, waiting = threading.Event(), threading.Event()
+
+    def regular() -> None:  # reads a new e-mail and sends its session, once check_mail waits
+        with lock:
+            running.set()
+            waiting.wait(5)
+            state.read.append("<m2>")
+            state.sent["<m2>#1"] = Sent(element={"title": "Sortie longue"}, known=True)
+            state.save(path)
+
+    def run_pass() -> tuple[State, State]:  # as __main__: nothing new by then
+        waiting.set()
+        with lock:
+            before = State.load(path)
+            return before, State.load(path)
+
+    passing = threading.Thread(target=regular)
+    passing.start()
+    running.wait(5)
+    result = anyio.run(call, path, run_pass, "check_mail")
+    passing.join()
+    assert result.structured_content["new_emails"] == 0
+    assert result.meta["lia/changed"] is False
+
+
 def served(path: Path, tokens: Mapping[str, str] = TOKENS, health: Health | None = None) -> Any:
-    return app(build(path, unused, lambda: None), tokens, health or Health(), timedelta(minutes=30))
+    return app(build(path, unused, no_pass), tokens, health or Health(), timedelta(minutes=30))
 
 
 def ask(
@@ -466,7 +503,7 @@ def test_a_session_is_saved_changed_and_deleted_directly(tmp_path: Path) -> None
     planning = Planning()
 
     async def use() -> list[Any]:
-        async with Client(build(path, planning.write, lambda: None)) as client:
+        async with Client(build(path, planning.write, no_pass)) as client:
             created = await client.call_tool("save_session", {"session": FOOTING})
             ref = created.structured_content["id"]
             changed = await client.call_tool(
@@ -506,7 +543,7 @@ def test_a_session_is_saved_changed_and_deleted_directly(tmp_path: Path) -> None
 
 def test_a_session_outside_the_schema_is_refused(tmp_path: Path) -> None:
     async def use() -> Any:
-        async with Client(build(tmp_path / "state.json", unused, lambda: None)) as client:
+        async with Client(build(tmp_path / "state.json", unused, no_pass)) as client:
             wrong = FOOTING | {"day": None}  # nor week
             return await client.call_tool("save_session", {"session": wrong})
 
@@ -576,7 +613,7 @@ def test_the_tools_fit_strict_tool_use_of_the_claude_api(tmp_path: Path) -> None
         async with Client(build(tmp_path / "state.json", unused, run_pass)) as client:
             return {t.name: t.input_schema for t in (await client.list_tools()).tools}
 
-    found = anyio.run(schemas, lambda: None)
+    found = anyio.run(schemas, no_pass)
     assert sorted(found) == ["check_mail", "coach_sessions", "delete_session", "save_session"]
     assert sorted(anyio.run(schemas, None)) == ["coach_sessions", "delete_session", "save_session"]
     checked = [strict_rules(schema) for schema in [*found.values(), Report.model_json_schema()]]

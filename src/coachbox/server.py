@@ -53,6 +53,9 @@ INSTRUCTIONS = (
 
 Write = Callable[[Callable[[Tempo, date], Outcome]], Outcome]
 """Runs a change with Tempo and today's date, one at a time with the passes."""
+Pass = Callable[[], tuple[State, State]]
+"""Runs a pass now, once the pass or change running ends: the state before and after it, read
+while no other can run."""
 
 
 def sessions(state: State) -> list[dict[str, Any]]:
@@ -100,14 +103,15 @@ async def _change(write: Write, work: Callable[[Tempo, date], Outcome]) -> types
 def build(
     state_file: Path,
     write: Write,
-    run_pass: Callable[[], None] | None = None,
+    run_pass: Pass | None = None,
     mail_week: date | None = None,
 ) -> MCPServer:
     """The server over the state in ``state_file``; ``write`` runs one change (under the lock
-    the regular passes share) and ``run_pass`` one pass, the tool ``check_mail`` (None: no such
-    tool, the e-mail pass's own server). ``mail_week``: the e-mail pass's server for an e-mail
-    of the week of this Monday, which changes only the coach's sessions from that week on
-    (``service._check``); None: a conversation's, with every right."""
+    the regular passes share) and ``run_pass`` one pass under that lock, the tool
+    ``check_mail`` (None: no such tool, the e-mail pass's own server). ``mail_week``: the
+    e-mail pass's server for an e-mail of the week of this Monday, which changes only the
+    coach's sessions from that week on (``service._check``); None: a conversation's, with
+    every right."""
 
     def coach_sessions() -> dict[str, Any]:
         """Les séances : id, origine (origin : coach pour un e-mail du coach, conversation pour
@@ -123,7 +127,8 @@ def build(
         aperçu. Sans id : une nouvelle séance ; avec l'id d'une séance (coach_sessions) : elle
         est remplacée en entier (en conversation, elle passe à l'origine conversation : les
         e-mails du coach ne la changent plus). Durée : celle donnée, sinon calculée à partir
-        des étapes. Avec son jour, son heure et une durée, elle est fixe à cette heure ; sinon
+        des étapes. Une séance dont le jour est passé ne se remplace plus (historique du
+        planning). Avec son jour, son heure et une durée, elle est fixe à cette heure ; sinon
         le planning la place ce jour-là, ou dans sa semaine de préférence ce jour-là, selon le
         réglage de coachbox (sans durée, il la garde « à confirmer »). Renvoie l'id, la
         réponse du planning (tempo), ce qu'il a reçu (sent) et le problème éventuel."""
@@ -135,7 +140,7 @@ def build(
 
     async def delete_session(id: str) -> types.CallToolResult:
         """Supprimer une séance (son id, coach_sessions) : elle est retirée du planning tout de
-        suite."""
+        suite. Une séance dont le jour est passé reste dans l'historique du planning."""
 
         def work(tempo: Tempo, today: date) -> Outcome:
             return service.delete(state_file, tempo, today, id, mail_week)
@@ -148,9 +153,7 @@ def build(
         async def check_mail() -> types.CallToolResult:
             """Relire la boîte e-mail du coach maintenant (sinon à la prochaine passe régulière) :
             les nouvelles séances partent dans le planning."""
-            before = State.load(state_file)
-            await anyio.to_thread.run_sync(run_pass)
-            after = State.load(state_file)
+            before, after = await anyio.to_thread.run_sync(run_pass)
             result = {
                 "new_emails": len(after.read) - len(before.read),
                 "sessions": sessions(after),

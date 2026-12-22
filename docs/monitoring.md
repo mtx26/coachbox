@@ -9,20 +9,21 @@ and why, in `COACHBOX_LANGUAGE` (French by default, quoted here):
 
 - an e-mail Claude could not read: « E-mail du coach du 20/11 « objet » : Claude n'a pas pu le
   lire. Il sera relu à la prochaine passe (…) ». The problem goes when the e-mail is read at a
-  later pass;
-- a session without a clear day or week, which Claude reports and which is not saved;
-- a session Tempo refused, with its reason. The problem goes when Tempo accepts it or the coach
-  cancels it;
-- a cancellation Tempo refused, with its reason;
+  later pass, or when it leaves the `COACHBOX_LOOKBACK_DAYS` window, never read again;
+- a session without a clear day or week, which Claude reports and which is not saved. The
+  problem goes when its e-mail leaves that window;
+- a session Tempo refused, with its reason. The problem goes when Tempo accepts it, the coach
+  cancels it, or its day is past;
+- a cancellation Tempo refused, with its reason. The problem goes when the session's day is
+  past;
 - Home Assistant's Garmin integration needing its owner: Garmin account to re-authenticate,
   or the integration not configured or not loaded ([Garmin](garmin.md#failures)). The problem
   goes after a pass without it.
 
-A problem with nothing more to do (a session without day, a refused cancellation) stays listed:
-it is notified only once. A past session, not sent by design, is not a problem (the problem of
-a refused session goes when its day is past). An e-mail from the coach's address that the
-receiving server did not authenticate is not notified, only logged: coachbox does not know it
-came from the coach.
+Each problem is notified once, and its notification cleared when it goes. A past session, not
+sent by design, is not a problem. An e-mail from the coach's address that the receiving server
+did not authenticate is not notified, only logged: coachbox does not know it came from the
+coach.
 
 ## Notifications
 

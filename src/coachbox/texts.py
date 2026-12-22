@@ -137,6 +137,10 @@ PAST = Text(
     fr="Le jour de cette séance est passé : elle n'irait pas au planning.",
     en="This session's day is past: it would never reach the planner.",
 )
+PAST_KEPT = Text(
+    fr="Le jour de cette séance est passé : elle reste dans l'historique du planning.",
+    en="This session's day is past: it stays in the planner's history.",
+)
 UNKNOWN = Text(fr="Séance inconnue : {ref}.", en="Unknown session: {ref}.")
 SAID = Text(
     fr="Séance dite en conversation : un e-mail du coach ne peut ni la remplacer ni la supprimer.",
