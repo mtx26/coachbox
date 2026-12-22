@@ -22,8 +22,14 @@ Tempo directly. The e-mail pass gives Claude the same tools, except `check_mail`
 ### `coach_sessions`
 
 The sessions (those of the e-mails and those said in conversation), with their id, their
-origin (`origin`: `coach` or `conversation`), their steps, and whether the planning has them
-(`in_planning`).
+origin (`origin`: `coach` or `conversation`), their steps, whether the planning has them
+(`in_planning`), and whether they were done, from the runs of Garmin
+([Garmin](garmin.md#runs-done)):
+
+| Field | Content |
+|---|---|
+| `done` | `true`: a run of its day is linked; `false`: its day is past without one; `null`: not known, or not yet. |
+| `run` | The run linked, else `null`: `id` (Garmin's activity id), `start` (local, with its offset), `minutes`, `km`. |
 
 ### `save_session`
 

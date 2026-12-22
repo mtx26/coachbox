@@ -1,7 +1,8 @@
 """One pass: the new e-mails read by Claude, which saves or deletes their sessions with the MCP
 tools (each change sent to Tempo at once), then Tempo brought up to date with what waits, then
-Garmin (``coachbox.garmin``, best effort); and a session saved or deleted in conversation (the
-same tools), sent to Tempo at once, to Garmin at the next pass.
+Garmin (``coachbox.garmin``, best effort), then the runs Garmin has, linked to the sessions
+(``coachbox.runs``, shown only); and a session saved or deleted in conversation (the same
+tools), sent to Tempo at once, to Garmin at the next pass.
 
 The state (a JSON file in the service's volume) keeps:
 - ``read``: the e-mails Claude has read (its final answer valid); the others are read again at
@@ -15,6 +16,8 @@ The state (a JSON file in the service's volume) keeps:
   there), which an e-mail never changes; the others come from the coach's e-mails;
 - ``sent``: per external id, the last element sent to Tempo and whether Tempo has it;
 - ``garmin``: per external id, the session's Garmin workout and calendar entry;
+- ``runs``: per external id, the run of Garmin linked to the session, or None (its day passed
+  without one);
 - ``problems``: what the coach sent that did not reach the planning, in French for the user
   (each one notified once, ``notified``, its notification cleared once it is gone): an e-mail
   Claude could not read (until it is read), a session without a clear day or week, a session
@@ -46,6 +49,7 @@ from coachbox.coach import Report
 from coachbox.garmin import Scheduled, Sync
 from coachbox.mail import Mail
 from coachbox.notify import tag
+from coachbox.runs import Run, Runs
 from coachbox.session import Session
 from coachbox.tempo import RefusedError, Tempo, TempoUnavailableError
 
@@ -66,6 +70,9 @@ class State(BaseModel):
     sessions: dict[str, Session] = {}
     sent: dict[str, Sent] = {}
     garmin: dict[str, Scheduled] = {}
+    runs: dict[str, Run | None] = {}
+    """The session's run (``coachbox.runs.link``); None: its day passed without one; absent:
+    not known (yet)."""
     problems: dict[str, str] = {}
     """By e-mail (``<Message-ID>``) or session (external id): why it is not in the planning;
     ``garmin``: Home Assistant's Garmin integration needs its owner."""
@@ -334,14 +341,16 @@ def run_once(
     to_garmin: Sync | None = None,
     lookback: timedelta = LOOKBACK,
     instruction: str = coach.INSTRUCTION,
+    runs: Runs | None = None,
 ) -> str | None:
     """Read the new e-mails with Claude, whose tools write the state and Tempo (stopping at the
     first e-mail it could not read), bring Tempo up to date with what waits, then Garmin with
     ``to_garmin`` (if given; it reads where Tempo placed the sessions; its outcome is its own
-    ``status``), then notify the new problems with ``notify`` (if given). ``tools`` gives the
-    pass's MCP server for an e-mail of the week of a Monday: it changes only the coach's
-    sessions from that week on (``_check``). Returns what kept the pass from going through (in
-    French, for ``/health``), None when nothing did; a mailbox failure raises."""
+    ``status``), then notify the new problems with ``notify`` (if given), then link the runs
+    of Garmin to the sessions with ``runs`` (if given; shown only). ``tools`` gives the pass's
+    MCP server for an e-mail of the week of a Monday: it changes only the coach's sessions
+    from that week on (``_check``). Returns what kept the pass from going through (in French,
+    for ``/health``), None when nothing did; a mailbox failure raises."""
     failures: list[str] = []
     for mail in mailbox.fetch(today - lookback, today):
         before = State.load(path)
@@ -391,6 +400,8 @@ def run_once(
     if notify is not None:
         notify_problems(state, notify)
         state.save(path)
+    if runs is not None:  # last: shown only, nothing waits for it
+        runs(state, today, lambda: state.save(path))
     return " ".join(failures) or None
 
 

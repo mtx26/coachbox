@@ -2,7 +2,8 @@
 gate), with the same tools and rights for both (owner's decision of 21/12, #5): the sessions,
 written directly, and a pass now.
 
-- ``coach_sessions`` reads the sessions (the state) and whether Tempo has them;
+- ``coach_sessions`` reads the sessions (the state), whether Tempo has them and whether they
+  were done (the run of Garmin linked, ``coachbox.runs``);
 - ``save_session`` saves a structured session (new, or replacing one by its id) and
   ``delete_session`` deletes one: Tempo is brought up to date at once, without preview;
 - ``check_mail`` runs a pass at once (the same as the regular passes, never two at a time).
@@ -55,13 +56,17 @@ Write = Callable[[Callable[[Tempo, date], Outcome]], Outcome]
 
 
 def sessions(state: State) -> list[dict[str, Any]]:
-    """The sessions, by day (or week), with where each comes from and whether Tempo has it."""
+    """The sessions, by day (or week), with where each comes from, whether Tempo has it and
+    whether it was done: ``done`` true (``run``: the run of Garmin linked), false (its day
+    passed without a run), null (not known, or not yet)."""
     listed = [
         session.model_dump(mode="json")
         | {
             "id": ref,
             "origin": "conversation" if ref in state.said else "coach",
             "in_planning": ref in state.sent and state.sent[ref].known,
+            "done": None if ref not in state.runs else state.runs[ref] is not None,
+            "run": None if (run := state.runs.get(ref)) is None else run.model_dump(mode="json"),
         }
         for ref, session in state.sessions.items()
     ]
@@ -100,7 +105,9 @@ def build(
     def coach_sessions() -> dict[str, Any]:
         """Les séances : id, origine (origin : coach pour un e-mail du coach, conversation pour
         une séance dite ou modifiée en conversation), jour ou semaine, heure, durée, étapes,
-        contenu, et si elles sont dans le planning."""
+        contenu, si elles sont dans le planning, et si elles sont faites d'après Garmin (done :
+        true avec la course, run : début, durée en minutes, distance en km ; false si son jour
+        est passé sans course ; null si on ne le sait pas, ou pas encore)."""
         return {"sessions": sessions(State.load(state_file))}
 
     async def save_session(session: Session, id: str | None = None) -> types.CallToolResult:

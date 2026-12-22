@@ -12,6 +12,7 @@ One pass runs every `COACHBOX_POLL_INTERVAL` (`python -m coachbox`), or at once 
 6. [Garmin](garmin.md) is brought up to date through Home Assistant, best effort, on the days
    Tempo placed the sessions on.
 7. Each new [problem](monitoring.md#problems) is notified once.
+8. The [runs done](garmin.md#runs-done) that Garmin has are linked to their sessions, shown only.
 
 ## Mailbox
 
@@ -104,6 +105,7 @@ renamed at each step:
 | `said` | The ids of the sessions said in conversation; the others come from the coach's e-mails. |
 | `sent` | Per id, the last element sent to Tempo and whether Tempo has it. |
 | `garmin` | Per id, the session's Garmin workout and calendar entry ([Garmin](garmin.md#no-duplicates)). |
+| `runs` | Per id, the run of Garmin linked to the session, or `null` when its day passed without one ([Garmin](garmin.md#runs-done)). |
 | `problems`, `notified` | What did not reach the planning, and what was notified ([Monitoring](monitoring.md#problems)). |
 
 coachbox 0.5's state is read as it is: its sessions, without steps, and what Tempo received.

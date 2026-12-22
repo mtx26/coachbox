@@ -13,7 +13,7 @@ Reference of every setting, file and port.
 | `COACHBOX_IMAP_MAX_BYTES` | `1000000` | Larger e-mails are never downloaded. |
 | `COACHBOX_SENDERS` | required | The coach's exact addresses, separated by commas, e.g. `coach@club.be,assistant@club.be`: the only senders read. `COACHBOX_SENDER`, its former name, is still read. |
 | `COACHBOX_LOOKBACK_DAYS` | `14` | The e-mails received during the last days are searched; one Claude could not read is read again until then. |
-| `COACHBOX_POLL_INTERVAL` | `30` | Minutes between two passes. `/health` reports a problem after twice this without a finished pass. |
+| `COACHBOX_POLL_INTERVAL` | `30` | Minutes between two passes. `/health` reports a problem after twice this without a finished pass. Each pass also reads the runs done ([Garmin](garmin.md#runs-done)). |
 | `COACHBOX_AUTHSERV_ID` | required | The `authserv-id` of the user's receiving server, the first word of its `Authentication-Results` header (`mx.google.com` for Gmail): only its verdict is believed. |
 | `COACHBOX_TEMPO_URL` | required | Tempo's API, e.g. `http://api:8000` in Tempo's stack. |
 | `COACHBOX_TEMPO_TIMEOUT` | `60` | Seconds Tempo's API may take to answer. |
@@ -21,12 +21,13 @@ Reference of every setting, file and port.
 | `COACHBOX_COACH_DAYS` | `flexible` | How the coach's day of a training without a fixed time reaches Tempo ([Tempo](tempo.md#the-element)). `flexible`: a preference, Tempo places the training in its week, preferably that day. `fixed`: a constraint, Tempo places it that day and chooses only its time. A change is sent to Tempo at the next pass. |
 | `COACHBOX_TIMEZONE` | `Europe/Brussels` | Tempo's time zone: the day that is « today », the day of an e-mail, and the day Tempo placed a session on ([Garmin](garmin.md#the-day-sent-to-garmin)). |
 | `COACHBOX_STATE_FILE` | `/state/state.json` | The state file. |
-| `COACHBOX_HA_URL` | none | Home Assistant, e.g. `http://homeassistant:8123`. With the secret `coachbox_ha_notify_token`, the problems are notified to `COACHBOX_HA_NOTIFY_PHONES` ([Monitoring](monitoring.md#notifications)) and the sessions go to Garmin through its Garmin Connect integration ([Garmin](garmin.md)). |
+| `COACHBOX_HA_URL` | none | Home Assistant, e.g. `http://homeassistant:8123`. With the secret `coachbox_ha_notify_token`, the problems are notified to `COACHBOX_HA_NOTIFY_PHONES` ([Monitoring](monitoring.md#notifications)) and the sessions go to Garmin through its Garmin Connect integration, whose runs are linked back to them ([Garmin](garmin.md)). |
 | `COACHBOX_HA_NOTIFY_PHONES` | none | The phones notified of each problem ([Monitoring](monitoring.md#notifications)): their Home Assistant services `notify.mobile_app_<device>` (Developer tools > Actions), separated by commas, e.g. `notify.mobile_app_phone_a,notify.mobile_app_phone_b`. None: nothing is notified. |
 | `COACHBOX_HA_NOTIFY_TITLE` | `coachbox` | The title of the notifications. |
 | `COACHBOX_HA_TIMEOUT` | `30` | Seconds Home Assistant may take to answer a notification, or the question whether the Garmin integration is loaded. |
-| `COACHBOX_GARMIN` | `true` | `false`: never send to Garmin, even when Home Assistant has the integration. |
+| `COACHBOX_GARMIN` | `true` | `false`: never send to Garmin nor read the runs done, even when Home Assistant has the integration. |
 | `COACHBOX_GARMIN_TIMEOUT` | `180` | Seconds a Garmin service call may take in Home Assistant, which calls Garmin, then refreshes its own data (up to 60 s), before it answers ([Garmin](garmin.md#no-duplicates)). |
+| `COACHBOX_GARMIN_RUNS_DAYS` | `7` | The sessions of the last days, today included, linked to the runs of their day ([Garmin](garmin.md#runs-done)). An older session not linked yet stays « not known ». Keep it within what the integration's latest 10 activities cover. |
 | `COACHBOX_SINCE` | none | An ISO 8601 date-time with its offset, e.g. `2026-12-04T10:00:00+01:00`. An e-mail sent before (its `Date` header) is never read, e.g. e-mails another reader already imported. Without it, all the e-mails of the last `COACHBOX_LOOKBACK_DAYS`. |
 | `COACHBOX_CLAUDE_EFFORT` | `medium` | Claude's effort: `low`, `medium`, `high`, `xhigh` or `max`. |
 | `COACHBOX_CLAUDE_MAX_TOKENS` | `16000` | Tokens at most per model call, its reasoning and its answer. |

@@ -4,7 +4,8 @@
 Lia, claude.ai through the MCP gate), whose changes run one at a time with
 the passes. In a pass, Claude reads each new e-mail with the same tools, from a server of its
 own in process; Garmin is brought up to date at its end, through Home Assistant's Garmin
-Connect integration. The problems are notified through Home Assistant when it is configured.
+Connect integration, whose runs are then linked to the sessions. The problems are notified
+through Home Assistant when it is configured.
 
 Configuration: environment variables ``COACHBOX_*`` and Docker secrets mounted in
 ``/run/secrets`` (file ``coachbox_<field>``), docs/configuration.md.
@@ -42,6 +43,7 @@ from coachbox.claude import Claude, Effort
 from coachbox.coach import CoachDays
 from coachbox.mail import Mailbox
 from coachbox.notify import Notifier
+from coachbox.runs import DAYS, Runs
 from coachbox.server import Health, app, build
 from coachbox.service import LOOKBACK, Outcome, run_once
 from coachbox.tempo import Tempo
@@ -141,6 +143,9 @@ class Settings(BaseSettings):
     """Seconds a Garmin service call may take: the integration calls Garmin, then refreshes its
     activity data (up to 60 s) before it answers. A creation cut short may still happen,
     unknown to coachbox: a duplicate at the next pass."""
+    garmin_runs_days: int = Field(DAYS, gt=0)
+    """The sessions of the last days, today included, linked to the runs of their day that
+    Home Assistant's Garmin Connect integration lists (its latest 10 activities)."""
     since: AwareDatetime | None = None
     """Optional, ISO 8601 with its offset: an e-mail sent before (``Date`` header) is never
     read, e.g. the e-mails an earlier reader already imported (docs/configuration.md)."""
@@ -214,7 +219,7 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
                 base_url=settings.tempo_url, headers=headers, timeout=settings.tempo_timeout
             )
         )
-        notify, to_garmin = None, None
+        notify, to_garmin, runs = None, None, None
         ha_token = secret(settings.ha_notify_token)
         if settings.ha_url and ha_token:
             ha = stack.enter_context(
@@ -230,6 +235,7 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
                 logger.info("no phone in COACHBOX_HA_NOTIFY_PHONES: nothing is notified")
             if settings.garmin:
                 to_garmin = garmin.Sync(ha, settings.garmin_timeout, tz)
+                runs = Runs(ha, tz, settings.garmin_runs_days)
 
         def write_now(work: Callable[[Tempo, date], Outcome]) -> Outcome:
             return work(Tempo(http, settings.coach_days), datetime.now(tz).date())
@@ -267,6 +273,7 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
                         to_garmin,
                         lookback,
                         instruction,
+                        runs,
                     )
                 except Exception as exc:
                     health.failure = f"La passe a échoué ({type(exc).__name__})."

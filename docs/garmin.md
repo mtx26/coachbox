@@ -2,7 +2,8 @@
 
 coachbox turns each session into a running workout of Garmin Connect and schedules it in the
 Garmin calendar on the day Tempo placed it on. Garmin's own calendar sync then brings it to the
-watch, where the workout can be followed step by step.
+watch, where the workout can be followed step by step. It then reads the runs Garmin has back
+and shows each session as done or not ([Runs done](#runs-done)).
 
 coachbox does not log in to Garmin. It goes through the
 [Garmin Connect integration](https://github.com/cyberjunky/home-assistant-garmin_connect) of
@@ -20,8 +21,8 @@ integration's workout services with its Home Assistant token. Sending to Garmin 
 2. Give coachbox Home Assistant's URL and a long-lived access token
    ([Configuration](configuration.md)): `COACHBOX_HA_URL` and the secret
    `coachbox_ha_notify_token`, the same as for the notifications. The token's user needs no
-   administrator rights: the workout services are open to any user. `COACHBOX_GARMIN` stays
-   `true` (the default).
+   administrator rights: the workout services and the sensors are open to any user.
+   `COACHBOX_GARMIN` stays `true` (the default).
 3. The next pass sends the sessions of today and later. Check `garmin` in `/health`
    ([Monitoring](monitoring.md#get-health)), then the Garmin calendar and the watch.
 
@@ -130,6 +131,46 @@ The state is saved after each answer. A failure half-way keeps what was done: th
 goes on from there and never creates the workout twice. One case is left: a creation whose
 answer never comes (the call is cut after `COACHBOX_GARMIN_TIMEOUT`, 3 minutes by default) may
 have created the workout, unknown to coachbox, which creates it again at the next pass.
+
+## Runs done
+
+At the end of each pass, coachbox reads the runs that Home Assistant's Garmin Connect
+integration has read from Garmin, and links each one to the session of its day. Lia and
+claude.ai see it in `coach_sessions` (`done`, `run`: [MCP server](mcp.md#coach_sessions)).
+Nothing is sent to Tempo (decision of 22/12, #8).
+
+coachbox reads the integration's sensor « Last activities »
+(`GET /api/states/sensor.garmin_connect_last_activities`, its attribute `last_activities`): the
+latest 10 activities, any sport, with their start, duration and distance. The integration
+refreshes it from Garmin at its own interval; coachbox reads it every `COACHBOX_POLL_INTERVAL`,
+and at once with `check_mail`. Neither reaches Garmin: the sensor is Home Assistant's.
+
+**The day is the only key.** The integration keeps only the main fields of an activity, not
+the workout it followed, so the workout sent to Garmin cannot tell which run was its own.
+
+- **Runs:** the activities whose type is a running one (`running`, `trail_running`,
+  `treadmill_running`, `track_running`, `virtual_run`…: a type containing `run`). Any other
+  sport is left out.
+- **Day of a run:** the date of its start in `COACHBOX_TIMEZONE`.
+- **Day of a session:** its day in the Garmin calendar, where the watch offered it (the day
+  Tempo placed it on, [above](#the-day-sent-to-garmin)), else its own day.
+- **Sessions looked at:** those whose day is in the last `COACHBOX_GARMIN_RUNS_DAYS` (7 by
+  default), today included. A run synced late is linked once it comes.
+- **Several on a day:** the runs of the day, by start, go to its sessions in the order of
+  their time, those without a time last. A run already linked is never linked again.
+
+| `done` | `run` | When |
+|---|---|---|
+| `true` | The run: `id` (Garmin's activity id), `start` (local, with its offset), `minutes`, `km` | A run of its day is linked. |
+| `false` | `null` | Its day is past and no run of that day was left for it. |
+| `null` | `null` | Not known: its day is today without a run yet, or to come, or older than the window when coachbox looked; or the sensor could not be read. |
+
+A linked run stays linked, even once it leaves the sensor's latest 10 activities, until the
+session is deleted or its day changes. The state keeps it (`runs` in `/state/state.json`).
+
+The sensor unreadable (Home Assistant unavailable, the integration not loaded or its entity
+renamed, an answer not understood): nothing changes, and the log says it once per cause. It is
+neither a `/health` error nor notified: the runs are shown only.
 
 ## Failures
 
