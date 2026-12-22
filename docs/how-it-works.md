@@ -14,7 +14,7 @@ One pass runs every `COACHBOX_POLL_INTERVAL` (`python -m coachbox`), or at once 
 7. Each new [problem](monitoring.md#problems) is notified once.
 8. The [runs done](garmin.md#runs-done) that Garmin has are linked to their sessions, shown only.
 
-The [sequence of a pass](model/behaviour.md#sequence-of-a-pass) shows these calls in order.
+The [sequence of a pass](model/behaviour.md) shows these calls in order.
 
 ## Mailbox
 
