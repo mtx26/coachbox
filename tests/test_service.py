@@ -20,10 +20,10 @@ from fake_ha import FakeHomeAssistant
 from fake_tempo import FakeTempo
 from mcp.server.mcpserver import MCPServer
 
-from coachbox import coach, notify
+from coachbox import coach, notify, texts
 from coachbox.claude import Claude
 from coachbox.coach import CoachDays
-from coachbox.garmin import SETUP, Sync
+from coachbox.garmin import Sync
 from coachbox.mail import Mail
 from coachbox.notify import Notifier
 from coachbox.server import build
@@ -275,6 +275,22 @@ def test_a_session_without_a_clear_day_is_a_problem(box: Box) -> None:
     }
     assert problems(box) == expected
     assert box.phones.notified == list(expected.values())
+
+
+@pytest.mark.usefixtures("english_miles")
+def test_the_problems_are_in_the_language_set(box: Box) -> None:
+    box.receive("m1", calls(saving(session("Footing", "2026-11-25"))), report("Côtes"))
+    box.run()
+    assert problems(box) == {
+        "m1#1": 'Coach\'s e-mail of 20 Nov "Plan": the session "Côtes" has no clear day; it is '
+        "not sent to the planner."
+    }
+    box.api.refused["*"] = "locked"
+    ref = box.tell(session("Footing", "2026-11-24")).id
+    assert (
+        problems(box)[ref]
+        == 'Coach\'s session "Footing" (24 Nov): the planner refused it (locked).'
+    )
 
 
 def test_the_mailbox_window_and_the_instruction_are_settings(
@@ -675,7 +691,7 @@ def test_a_garmin_integration_needing_its_owner_is_notified_once(box: Box) -> No
     box.tell(session("Footing", "2026-11-25"))
     for _ in range(3):
         box.run()
-    assert box.phones.notified == [SETUP] and box.failure is None
+    assert box.phones.notified == [texts.GARMIN_SETUP()] and box.failure is None
     assert box.phones.sent == [
         (notify.tag("garmin"), "/config/integrations/integration/garmin_connect")
     ]

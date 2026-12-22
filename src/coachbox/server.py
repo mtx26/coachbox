@@ -35,9 +35,9 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.tools import Tool
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from coachbox import service
-from coachbox.french import more_than
+from coachbox import service, texts
 from coachbox.garmin import Status
+from coachbox.runs import Run
 from coachbox.service import ChangeError, Outcome, State
 from coachbox.session import Session
 from coachbox.tempo import Tempo
@@ -58,7 +58,9 @@ Write = Callable[[Callable[[Tempo, date], Outcome]], Outcome]
 def sessions(state: State) -> list[dict[str, Any]]:
     """The sessions, by day (or week), with where each comes from, whether Tempo has it and
     whether it was done: ``done`` true (``run``: the run of Garmin linked), false (its day
-    passed without a run), null (not known, or not yet)."""
+    passed without a run), null (not known, or not yet). The run's distance is in
+    ``COACHBOX_DISTANCE_UNIT``, under its name (``km`` or ``mi``); the sessions' own paces and
+    distances are those of their schema, whatever the unit."""
     listed = [
         session.model_dump(mode="json")
         | {
@@ -66,11 +68,16 @@ def sessions(state: State) -> list[dict[str, Any]]:
             "origin": "conversation" if ref in state.said else "coach",
             "in_planning": ref in state.sent and state.sent[ref].known,
             "done": None if ref not in state.runs else state.runs[ref] is not None,
-            "run": None if (run := state.runs.get(ref)) is None else run.model_dump(mode="json"),
+            "run": None if (run := state.runs.get(ref)) is None else _run(run),
         }
         for ref, session in state.sessions.items()
     ]
     return sorted(listed, key=lambda s: str(s["day"] or s["week"]))
+
+
+def _run(run: Run) -> dict[str, Any]:
+    shown = run.model_dump(mode="json", exclude={"km"})
+    return shown | {texts.UNIT: None if run.km is None else texts.from_km(run.km)}
 
 
 def _result(content: dict[str, Any], changed: bool) -> types.CallToolResult:
@@ -106,8 +113,9 @@ def build(
         """Les séances : id, origine (origin : coach pour un e-mail du coach, conversation pour
         une séance dite ou modifiée en conversation), jour ou semaine, heure, durée, étapes,
         contenu, si elles sont dans le planning, et si elles sont faites d'après Garmin (done :
-        true avec la course, run : début, durée en minutes, distance en km ; false si son jour
-        est passé sans course ; null si on ne le sait pas, ou pas encore)."""
+        true avec la course, run : début, durée en minutes, distance en km, ou en miles sous
+        la clé mi ; false si son jour est passé sans course ; null si on ne le sait pas, ou pas
+        encore)."""
         return {"sessions": sessions(State.load(state_file))}
 
     async def save_session(session: Session, id: str | None = None) -> types.CallToolResult:
@@ -160,7 +168,8 @@ class Health:
     """The outcome of the last pass, for ``GET /health``."""
 
     failure: str | None = None
-    """What kept the last pass from going through, in French; None: it went through."""
+    """What kept the last pass from going through (``coachbox.texts``); None: it went
+    through."""
     finished: datetime = field(default_factory=lambda: datetime.now(UTC))
     """When the last pass ended (the start of the process before the first one)."""
     garmin: Status | None = None
@@ -169,7 +178,7 @@ class Health:
 
     def problem(self, every: timedelta) -> str | None:
         if datetime.now(UTC) - self.finished > 2 * every:
-            return f"Aucune passe terminée depuis {more_than((2 * every).total_seconds())}."
+            return texts.NO_PASS(duration=texts.more_than((2 * every).total_seconds()))
         return self.failure
 
 

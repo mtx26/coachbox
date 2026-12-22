@@ -31,7 +31,7 @@ from mcp import Client
 from mcp.server.mcpserver import MCPServer
 from pydantic import BaseModel, ValidationError
 
-from coachbox.french import more_than
+from coachbox import texts
 
 logger = logging.getLogger(__name__)
 
@@ -41,8 +41,8 @@ FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
 
 class ClaudeUnavailableError(Exception):
-    """No valid answer (outage, limit, refusal, answer outside the schema), with its reason in
-    French: the e-mail waits for the next pass."""
+    """No valid answer (outage, limit, refusal, answer outside the schema), with its reason
+    (``coachbox.texts``): the e-mail waits for the next pass."""
 
 
 def log_usage(purpose: str, response: BetaMessage, started: float) -> None:
@@ -100,12 +100,12 @@ class Claude:
                 raise
             raise ClaudeUnavailableError(reason) from exc
         if last.stop_reason == "refusal":  # after the fallback model, if any, declined too
-            raise ClaudeUnavailableError("refus de Claude")
+            raise ClaudeUnavailableError(texts.CLAUDE_REFUSAL())
         if last.stop_reason != "end_turn":
-            raise ClaudeUnavailableError("réponse coupée")
+            raise ClaudeUnavailableError(texts.CLAUDE_CUT())
         answer = last.parsed_output
         if answer is None:
-            raise ClaudeUnavailableError("aucune réponse finale")
+            raise ClaudeUnavailableError(texts.CLAUDE_NO_ANSWER())
         return answer
 
     async def _run[T: BaseModel](
@@ -141,24 +141,25 @@ class Claude:
 
 
 def _reason(exc: BaseException, read_seconds: float) -> str | None:
-    """Why the API gave no answer, in French; None: not a failure of the API (raised as is)."""
+    """Why the API gave no answer (``coachbox.texts``); None: not a failure of the API (raised
+    as is)."""
     while isinstance(exc, BaseExceptionGroup) and len(exc.exceptions) == 1:
         exc = exc.exceptions[0]  # the in-process MCP client's task groups wrap what they run
     match exc:
         case AuthenticationError() | PermissionDeniedError():
-            return "accès à l'API Claude refusé (clé)"
+            return texts.CLAUDE_KEY()
         case PaymentRequiredError() | EnforcedSpendLimitReachedError():
-            return "crédit ou plafond de l'API Claude épuisé"
+            return texts.CLAUDE_CREDIT()
         case RateLimitError():
-            return "limite de l'API Claude atteinte"
+            return texts.CLAUDE_RATE()
         case APIStatusError():
             # Its message names the cause (a credit too low, for example), never the request.
             logger.warning("llm error %s %s: %s", exc.status_code, exc.request_id, exc.message)
-            return f"erreur de l'API Claude {exc.status_code}"
+            return texts.CLAUDE_ERROR(status=exc.status_code)
         case APIConnectionError():  # its own timeouts included
-            return "API Claude injoignable"
+            return texts.CLAUDE_UNREACHABLE()
         case TimeoutError():  # read_seconds
-            return f"lecture de {more_than(read_seconds)}"
+            return texts.CLAUDE_TOO_LONG(duration=texts.more_than(read_seconds))
         case ValidationError():  # a text outside the schema, parsed by the SDK
-            return "réponse hors du schéma"
+            return texts.CLAUDE_OFF_SCHEMA()
     return None

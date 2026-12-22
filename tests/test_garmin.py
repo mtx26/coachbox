@@ -15,8 +15,8 @@ import pytest
 from fake_ha import FakeHomeAssistant
 from fake_tempo import BEFORE_42, FakeTempo, activity, utc
 
-from coachbox import garmin
-from coachbox.garmin import SETUP, Scheduled, Sync, workout
+from coachbox import garmin, texts
+from coachbox.garmin import Scheduled, Sync, workout
 from coachbox.service import State
 from coachbox.session import Session
 from coachbox.tempo import Tempo, placements
@@ -24,6 +24,8 @@ from coachbox.tempo import Tempo, placements
 TODAY = date(2026, 11, 20)  # a Friday
 TZ = ZoneInfo("Europe/Brussels")
 """``COACHBOX_TIMEZONE``, Tempo's."""
+SETUP = texts.GARMIN_SETUP()
+"""The integration's problem."""
 WAIT = 42.0
 """``COACHBOX_GARMIN_TIMEOUT``, in seconds."""
 

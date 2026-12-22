@@ -119,6 +119,26 @@ def test_the_steps_are_written_for_the_planning() -> None:
     )
 
 
+@pytest.mark.usefixtures("english_miles")
+def test_the_steps_are_written_in_the_language_and_unit_set() -> None:
+    """Saved in meters and seconds per km, written in miles: 3:45/km is 6:02/mi."""
+    assert text(session()) == (
+        "Warm-up 15 min\n"
+        "6 x (Interval 1000 m at 6:02-6:18/mi; Recovery 2 min (trot))\n"
+        "Cool-down 10 min at 130-145 bpm\n"
+        "\n"
+        "Sur piste."
+    )
+    steps = [
+        step(seconds=4500, pace={"fastest": 330, "slowest": 330}),
+        step(type="rest", seconds=None, meters=5000, heart_rate={"low": 150, "high": 150}),
+        step(type="cooldown", seconds=None),
+    ]
+    assert text(session(blocks=[{"repeat": 1, "steps": steps}], notes="")) == (
+        "Interval 1 h 15 min at 8:51/mi\nRest 3.11 mi at 150 bpm\nCool-down until the lap button"
+    )
+
+
 @pytest.mark.parametrize(
     ("fields", "error"),
     [

@@ -137,7 +137,7 @@ def test_an_e_mail_read_for_too_long_is_given_up(tmp_path: Path) -> None:
     # The pass holds the lock of the changes while Claude reads: one e-mail never holds it long.
     api = FakeClaude()
     api.answers += [report()]
-    claude = Claude(api.client, MODEL, read_seconds=0)  # the words: tests/test_french.py
+    claude = Claude(api.client, MODEL, read_seconds=0)  # the words: tests/test_texts.py
     with pytest.raises(ClaudeUnavailableError, match=r"^lecture de plus de "):
         claude.read(Report, "Lis.", "E-mail", tools(tmp_path))
     assert api.asked == []

@@ -70,8 +70,9 @@ uses it with `COACHBOX_HA_URL` and its Home Assistant token
 
 ## Documentation
 
-Strings that coachbox emits (problems, `/health` messages, MCP tool descriptions and errors)
-are in French. The docs quote them exactly, between « ».
+Strings that coachbox emits (problems, `/health` messages, MCP tool errors, the sessions' text
+in Tempo) are in `COACHBOX_LANGUAGE`, French by default. The docs quote the French ones, between
+« ». The MCP tools' descriptions, read by models, stay in French.
 
 | Document | Kind | Content |
 |---|---|---|

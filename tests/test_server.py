@@ -22,10 +22,10 @@ from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from pydantic import ValidationError
 
-from coachbox import coach
+from coachbox import coach, texts
 from coachbox.__main__ import Settings
 from coachbox.coach import Report
-from coachbox.garmin import SETUP, Status, Sync
+from coachbox.garmin import Status, Sync
 from coachbox.server import Health, app, build
 from coachbox.service import Outcome, Sent, State
 from coachbox.session import Session
@@ -217,8 +217,13 @@ def test_the_household_s_settings_default_to_its_values(required: pytest.MonkeyP
     assert (settings.claude_effort, settings.claude_max_tokens) == ("medium", 16_000)
     assert (settings.claude_turns, settings.claude_timeout) == (20, 300.0)
     assert settings.instruction() == coach.INSTRUCTION
+    assert (settings.language, settings.distance_unit) == ("fr", "km")
     required.setenv("COACHBOX_SENDERS", "coach@club.be, adjoint@club.be")
-    assert Settings().senders == ["coach@club.be", "adjoint@club.be"]
+    required.setenv("COACHBOX_LANGUAGE", "en")
+    required.setenv("COACHBOX_DISTANCE_UNIT", "mi")
+    settings = Settings()
+    assert settings.senders == ["coach@club.be", "adjoint@club.be"]
+    assert (settings.language, settings.distance_unit) == ("en", "mi")
 
 
 @pytest.mark.parametrize(
@@ -239,6 +244,8 @@ def test_the_household_s_settings_default_to_its_values(required: pytest.MonkeyP
         ("CLAUDE_TURNS", "0"),
         ("CLAUDE_TIMEOUT", "0"),
         ("SENDERS", " , "),
+        ("LANGUAGE", "de"),
+        ("DISTANCE_UNIT", "miles"),
     ],
 )
 def test_settings_out_of_bounds_stop_coachbox(
@@ -345,7 +352,7 @@ def test_health_says_how_garmin_went_without_changing_its_status(tmp_path: Path)
         "error_at": None,
     }
     assert health.garmin is not None
-    health.garmin.failed(SETUP, datetime(2026, 11, 20, 8, tzinfo=UTC))
+    health.garmin.failed(texts.GARMIN_SETUP(), datetime(2026, 11, 20, 8, tzinfo=UTC))
     health.garmin.synced = datetime(2026, 11, 20, 7, 30, tzinfo=UTC)
     sent = ask(guarded, "/health", None, "GET")
     assert sent[0]["status"] == 200
@@ -354,7 +361,7 @@ def test_health_says_how_garmin_went_without_changing_its_status(tmp_path: Path)
         "problem": None,
         "garmin": {
             "synced": "2026-11-20T07:30:00+00:00",
-            "error": SETUP,
+            "error": texts.GARMIN_SETUP(),
             "error_at": "2026-11-20T08:00:00+00:00",
         },
     }

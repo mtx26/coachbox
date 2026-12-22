@@ -22,8 +22,12 @@ Each block is repeated `repeat` times (1: once) with its `steps`. A step has:
 |---|---|
 | `type` | `warmup`, `interval`, `recovery`, `rest`, `cooldown` or `other`. |
 | `seconds` | Ends after this time, or `null`. |
-| `meters` | Ends after this distance, or `null`. Both `null`: ends at the Lap button. |
+| `meters` | Ends after this distance in meters, or `null`. Both `null`: ends at the Lap button. |
 | `pace` | Target pace, `fastest` and `slowest` in seconds per km, or `null`. |
+
+Meters and seconds per km whatever `COACHBOX_DISTANCE_UNIT`: a pace given per mile is converted
+(7:15/mi -> 270), and only the [readable text](#readable-text) and the runs shown are in
+miles.
 | `heart_rate` | Target heart rate, `low` and `high` in beats per minute, or `null`. |
 | `description` | What the step adds in words, or empty. |
 
@@ -42,7 +46,9 @@ without pace, the Lap button), or a session without steps: the duration is unkno
 ## Readable text
 
 Tempo receives the steps as text, one line per step, a repeated block on one line, then the
-notes. For example:
+notes, in `COACHBOX_LANGUAGE` with the distances and paces in `COACHBOX_DISTANCE_UNIT`. A distance
+is in meters, except whole kilometers from 2 km (`5 km`) or, in miles, from a mile, to the
+hundredth (`3.11 mi`): track distances stay in meters. For example, by default:
 
 ```text
 Échauffement 15 min
@@ -51,6 +57,18 @@ Retour au calme 10 min à 130-145 bpm
 
 Sur piste.
 ```
+
+With `COACHBOX_LANGUAGE=en` and `COACHBOX_DISTANCE_UNIT=mi`:
+
+```text
+Warm-up 15 min
+6 x (Interval 1000 m at 6:02-6:18/mi; Recovery 2 min (trot))
+Cool-down 10 min at 130-145 bpm
+
+Sur piste.
+```
+
+The notes are the coach's own words, never translated.
 
 ## Strict tool use
 

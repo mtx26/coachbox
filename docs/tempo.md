@@ -46,7 +46,8 @@ Times are local to Tempo, without offset: Tempo reads them in its time zone.
   proposal instead, and coachbox has nothing more to handle.
 
 Only what changed is sent; a new `COACHBOX_COACH_DAYS` changes the window of the trainings
-still to come, sent again at the next pass. Tempo unavailable: the rest waits for the next
+still to come, a new `COACHBOX_LANGUAGE` or `COACHBOX_DISTANCE_UNIT` their notes: they are sent
+again at the next pass. Tempo unavailable: the rest waits for the next
 pass, without reading the e-mail again. A refusal (422) is logged with the reason Tempo gives
 and not sent again until the session changes. A session whose day (or, without day, week) is
 past is not sent. A session without day nor week, or a race without day, is not saved.

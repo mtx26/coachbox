@@ -34,6 +34,8 @@ Reference of every setting, file and port.
 | `COACHBOX_CLAUDE_TURNS` | `20` | Model calls at most for one e-mail: each is billed. |
 | `COACHBOX_CLAUDE_TIMEOUT` | `300` | Seconds at most for one e-mail, its tool calls included: the changes made in conversation wait for the pass. |
 | `COACHBOX_COACH_PROMPT_FILE` | none | A UTF-8 text file: how the coach writes (language, abbreviations, weekly plan table), in English, given to Claude after the fixed rules. None: the household's coach, in French (`COACH` in `coachbox/coach.py`, a model to start from). Mount it read-only. |
+| `COACHBOX_LANGUAGE` | `fr` | The language of the texts coachbox emits: the problems (notified, and in the MCP tools' results), `/health`, the MCP tools' refusals and the sessions' text in Tempo. `fr` or `en`. The prompts and the MCP tools' descriptions, read by models, are not translated. A change is sent to Tempo at the next pass. |
+| `COACHBOX_DISTANCE_UNIT` | `km` | The unit of the distances and paces in those texts ([Sessions](sessions.md#readable-text)) and of the runs `coach_sessions` shows ([MCP server](mcp.md#coach_sessions)): `km` or `mi`. The sessions keep meters and seconds per km, Garmin its own units. A change is sent to Tempo at the next pass. |
 | `COACHBOX_MCP_CLIENTS` | `lia,claude` | The MCP clients, separated by commas (lower case, digits, `_`). Each one is served with its own token, the secret `coachbox_<client>_token` ([MCP server](mcp.md)). |
 | `COACHBOX_PORT` | `8000` | The HTTP port: `/health` and `/mcp`. |
 
@@ -62,7 +64,8 @@ coachbox stops at startup, with an error that names the setting, when:
 - two clients' tokens are the same: each client must be revocable alone;
 - `COACHBOX_COACH_PROMPT_FILE` cannot be read;
 - a phone of `COACHBOX_HA_NOTIFY_PHONES` is not `notify.mobile_app_<device>`,
-  `COACHBOX_COACH_DAYS` is neither `flexible` nor `fixed`, `COACHBOX_CLAUDE_EFFORT` is not an
+  `COACHBOX_COACH_DAYS` is neither `flexible` nor `fixed`, `COACHBOX_LANGUAGE` neither `fr`
+  nor `en`, `COACHBOX_DISTANCE_UNIT` neither `km` nor `mi`, `COACHBOX_CLAUDE_EFFORT` is not an
   effort, a port is not 1 to 65535, or a timeout, an interval, a number of days, bytes, tokens
   or turns is not positive.
 
