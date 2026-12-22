@@ -1,7 +1,8 @@
 """Home Assistant 2026.12's REST API with the Garmin Connect integration 3.1.3, simulated: ``GET
-/api/config`` and the integration's workout services (``POST /api/services/garmin_connect/
-<service>``), answered as Home Assistant answers them (``services.py`` of the integration,
-``components/api`` of Home Assistant), each call kept. No network, no Home Assistant, no Garmin.
+/api/config``, the integration's workout services (``POST /api/services/garmin_connect/
+<service>``) and its sensor « Last activities » (``GET /api/states/<entity>``), answered as Home
+Assistant answers them (``services.py`` and ``sensor.py`` of the integration, ``components/api``
+of Home Assistant), each service call kept. No network, no Home Assistant, no Garmin.
 
 - A service Home Assistant does not have, or data its schema refuses: 400, plain text.
 - A ``ServiceValidationError`` (no account, integration not loaded): 400, ``{"message": …}``.
@@ -20,6 +21,7 @@ import httpx2
 URL = "http://homeassistant:8123"
 TOKEN = "ha-token"
 DOMAIN = "garmin_connect"
+ACTIVITIES = "sensor.garmin_connect_last_activities"
 
 _NOT_FOUND = {
     "create_workout": "POST failed: 404",
@@ -59,7 +61,8 @@ class FakeHomeAssistant:
     unreachable; ``invalid``: Home Assistant's own validation message to every service call
     (400), e.g. the integration not loaded; ``relogin``: Garmin refuses the integration's
     tokens; ``failing``: those services fail on Garmin's side. ``workouts`` and ``schedules``:
-    Garmin's library and calendar."""
+    Garmin's library and calendar; ``activities``: the latest activities, as the sensor « Last
+    activities » lists them (None: no such sensor)."""
 
     def __init__(self) -> None:
         self.calls: list[tuple[Any, ...]] = []
@@ -71,6 +74,7 @@ class FakeHomeAssistant:
         self.workouts: dict[int, dict[str, Any]] = {}
         self.schedules: dict[int, int] = {}
         """Calendar entry id: its workout id."""
+        self.activities: list[dict[str, Any]] | None = []
         self.timeouts: set[float] = set()
         """How long the service calls wait for their answer (read timeout, in seconds)."""
         self._ids = itertools.count(101)
@@ -90,6 +94,14 @@ class FakeHomeAssistant:
         if (request.method, request.url.path) == ("GET", "/api/config"):
             loaded = [DOMAIN, f"{DOMAIN}.sensor", f"{DOMAIN}.calendar"] if self.loaded else []
             return httpx2.Response(200, json={"components": ["api", "script", *loaded]})
+        if request.method == "GET":
+            absent = not self.loaded or self.activities is None
+            if request.url.path != f"/api/states/{ACTIVITIES}" or absent:
+                return self._message(404, "Entity not found.")
+            attributes = {"last_activities": self.activities, "friendly_name": "Last activities"}
+            return httpx2.Response(
+                200, json={"entity_id": ACTIVITIES, "state": "0", "attributes": attributes}
+            )
         assert request.method == "POST"
         self.timeouts.add(request.extensions["timeout"]["read"])
         domain, _, service = request.url.path.removeprefix("/api/services/").partition("/")

@@ -22,7 +22,7 @@ flowchart LR
     lia[Lia] -->|MCP: same tools| coachbox
     ai[claude.ai] -->|MCP through the MCP gate: same tools| coachbox
     coachbox -->|create_event, delete_event, list_activities| tempo[Tempo]
-    coachbox -->|workout services, best effort| hag[Home Assistant: Garmin Connect integration]
+    coachbox -->|workout services, runs done; best effort| hag[Home Assistant: Garmin Connect integration]
     hag --> garmin[Garmin Connect, then the watch]
     coachbox -->|problems, once| ha[Phones, through Home Assistant]
 ```
@@ -34,6 +34,8 @@ flowchart LR
 - **Structured sessions** checked by strict schemas: what Claude is unsure of stays empty.
 - **Planner and watch**: each session goes to Tempo and, through Home Assistant's Garmin Connect
   integration, to Garmin Connect.
+- **Runs done**: the runs Garmin has are linked to the sessions of their day, for Lia and
+  claude.ai.
 - **MCP server**: Lia and claude.ai see and edit the same sessions.
 - **Monitoring**: a `/health` probe, and each problem notified once to the chosen phones.
 
@@ -76,7 +78,7 @@ are in French. The docs quote them exactly, between « ».
 | [How it works](docs/how-it-works.md) | Explanation | One pass: the mailbox, Claude and its tools, the state. |
 | [Sessions](docs/sessions.md) | Reference | The structured session and its duration. |
 | [Tempo](docs/tempo.md) | Reference | What Tempo receives, fixed or flexible. |
-| [Garmin](docs/garmin.md) | Reference and how-to | Set up through Home Assistant, the workouts, the day sent, failures. |
+| [Garmin](docs/garmin.md) | Reference and how-to | Set up through Home Assistant, the workouts, the day sent, the runs done, failures. |
 | [MCP server](docs/mcp.md) | Reference | The tools of Lia and claude.ai. |
 | [Monitoring](docs/monitoring.md) | Reference | Problems, notifications, `/health`, log lines. |
 | [Configuration](docs/configuration.md) | Reference | Variables, secrets, files, ports, network. |

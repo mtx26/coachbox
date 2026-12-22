@@ -21,8 +21,8 @@ The CI runs the same checks on every push and pull request. The tests call no re
   refused as before Tempo#42 or answered as Tempo#42 decided;
 - the IMAP server and Home Assistant are simulated;
 - Home Assistant's Garmin Connect integration is simulated: `tests/fake_ha.py` answers
-  `GET /api/config` and the workout services as Home Assistant does, errors included. No test
-  calls Home Assistant or Garmin.
+  `GET /api/config`, the workout services and the sensor « Last activities » as Home Assistant
+  does, errors included. No test calls Home Assistant or Garmin.
 
 Sessions and e-mails in the tests are invented.
 

@@ -233,6 +233,7 @@ def test_the_household_s_settings_default_to_its_values(required: pytest.MonkeyP
         ("POLL_INTERVAL", "0"),
         ("LOOKBACK_DAYS", "0"),
         ("TEMPO_TIMEOUT", "0"),
+        ("GARMIN_RUNS_DAYS", "0"),
         ("CLAUDE_EFFORT", "extreme"),
         ("CLAUDE_MAX_TOKENS", "0"),
         ("CLAUDE_TURNS", "0"),
@@ -275,6 +276,7 @@ def test_home_assistant_s_settings_have_defaults(required: pytest.MonkeyPatch) -
     assert (settings.ha_notify_phones, settings.ha_timeout) == ([], 30.0)  # none: not notified
     assert settings.ha_notify_title == "coachbox"
     assert (settings.garmin, settings.garmin_timeout) == (True, 180.0)
+    assert settings.garmin_runs_days == 7
     required.setenv(
         "COACHBOX_HA_NOTIFY_PHONES", "notify.mobile_app_phone_a, notify.mobile_app_phone_b"
     )
@@ -282,11 +284,13 @@ def test_home_assistant_s_settings_have_defaults(required: pytest.MonkeyPatch) -
     required.setenv("COACHBOX_HA_TIMEOUT", "10")
     required.setenv("COACHBOX_GARMIN", "false")  # never sent, even with the integration
     required.setenv("COACHBOX_GARMIN_TIMEOUT", "300")
+    required.setenv("COACHBOX_GARMIN_RUNS_DAYS", "14")
     settings = Settings()
     assert settings.ha_notify_phones == ["notify.mobile_app_phone_a", "notify.mobile_app_phone_b"]
     assert settings.ha_timeout == 10.0
     assert settings.ha_notify_title == "Entraînement"
     assert (settings.garmin, settings.garmin_timeout) == (False, 300.0)
+    assert settings.garmin_runs_days == 14
     for other in ("notify.notify", "script.notifier", "mobile_app_phone_a"):  # phones only
         required.setenv("COACHBOX_HA_NOTIFY_PHONES", f"notify.mobile_app_phone_a,{other}")
         with pytest.raises(ValidationError, match="ha_notify_phones"):

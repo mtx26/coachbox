@@ -129,4 +129,7 @@ secret:
   garmin_connect integration loaded: nothing sent`; once per cause, `Garmin: where Tempo placed
   the sessions is unknown (<exception>: <message>): each on its own day` (Tempo refuses the
   read, before Tempo#42) or `…: Garmin keeps the days it has` (Tempo unreachable, or its answer
-  not understood) ([Garmin](garmin.md#the-day-sent-to-garmin)).
+  not understood) ([Garmin](garmin.md#the-day-sent-to-garmin));
+- for the runs done ([Garmin](garmin.md#runs-done)): `Garmin: <id> done (run <activity id>)`;
+  once per cause, a warning `Garmin: sensor.garmin_connect_last_activities not read (<reason>):
+  the runs wait`.
