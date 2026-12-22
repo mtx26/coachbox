@@ -11,11 +11,13 @@ from collections.abc import Callable
 from datetime import date
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx2
 import pytest
 from fake_claude import FakeClaude, call, calls, error, message, report, saving
 from fake_ha import FakeHomeAssistant
+from fake_tempo import FakeTempo
 from mcp.server.mcpserver import MCPServer
 
 from coachbox import coach, notify
@@ -60,32 +62,6 @@ def session(title: str, day: str | None, **fields: Any) -> dict[str, Any]:
     } | fields
 
 
-class Api:
-    """Tempo's ``/v1/operations``: the calls received; ``down`` answers 503, ``refused`` 422 (by
-    external id, ``*`` for any), ``kept`` a removal Tempo keeps (the user changed it)."""
-
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, dict[str, Any]]] = []
-        self.down = False
-        self.refused: dict[str, str] = {}
-        self.kept: set[str] = set()
-
-    def __call__(self, request: httpx2.Request) -> httpx2.Response:
-        assert request.headers["Authorization"] == "Bearer token"
-        if self.down:
-            return httpx2.Response(503)
-        body = json.loads(request.content)
-        name = request.url.path.removeprefix("/v1/operations/")
-        ref = body["external_id"]
-        if (reason := self.refused.get(ref) or self.refused.get("*")) is not None:
-            return httpx2.Response(422, json={"detail": reason})
-        self.calls.append((name, body))
-        result: dict[str, Any] = {"outcome": "created"}
-        if name == "delete_event":
-            result = {"activity": {}, "kept": True} if ref in self.kept else {"deleted": "a1"}
-        return httpx2.Response(200, json={"ok": True, "result": result})
-
-
 class Phones:
     """The phones, through Home Assistant: the problems notified (``notified``, with their tag
     and URL in ``sent``) and the tags cleared (``cleared``); ``down``: Home Assistant
@@ -115,12 +91,12 @@ class Box:
     def __init__(self, tmp_path: Path) -> None:
         self.mails: list[Mail] = []
         self.claude = FakeClaude()
-        self.api = Api()
+        self.api = FakeTempo()
         self.path = tmp_path / "state.json"
         self.phones = Phones()
         self.failure: str | None = None
         self.ha = FakeHomeAssistant()
-        self.garmin = Sync(self.ha.client(), timeout=180.0)
+        self.garmin = Sync(self.ha.client(), timeout=180.0, tz=ZoneInfo("Europe/Brussels"))
         self.days: CoachDays = "flexible"
         """``COACHBOX_COACH_DAYS``."""
 
@@ -141,11 +117,7 @@ class Box:
         self.claude.answers += answers
 
     def http(self) -> httpx2.Client:
-        return httpx2.Client(
-            base_url="http://tempo",
-            headers={"Authorization": "Bearer token"},
-            transport=httpx2.MockTransport(self.api),
-        )
+        return self.api.client()
 
     def run(self) -> list[tuple[str, dict[str, Any]]]:
         """One pass; the calls Tempo received during it."""
@@ -695,6 +667,7 @@ def test_a_session_said_in_conversation_reaches_garmin_at_the_next_pass(box: Box
     assert box.ha.calls == []  # the conversation answers without waiting for Garmin
     box.run()
     assert box.ha.calls[0] == ("create", "Côtes")
+    assert box.api.reads == 1  # where Tempo placed it, read once in the pass
 
 
 def test_a_garmin_integration_needing_its_owner_is_notified_once(box: Box) -> None:

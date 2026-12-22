@@ -19,7 +19,7 @@ Reference of every setting, file and port.
 | `COACHBOX_TEMPO_TIMEOUT` | `60` | Seconds Tempo's API may take to answer. |
 | `COACHBOX_CLAUDE_MODEL` | `claude-sonnet-5-5` | The Claude model. |
 | `COACHBOX_COACH_DAYS` | `flexible` | How the coach's day of a training without a fixed time reaches Tempo ([Tempo](tempo.md#the-element)). `flexible`: a preference, Tempo places the training in its week, preferably that day. `fixed`: a constraint, Tempo places it that day and chooses only its time. A change is sent to Tempo at the next pass. |
-| `COACHBOX_TIMEZONE` | `Europe/Brussels` | Tempo's time zone: the day that is « today » and the day of an e-mail. |
+| `COACHBOX_TIMEZONE` | `Europe/Brussels` | Tempo's time zone: the day that is « today », the day of an e-mail, and the day Tempo placed a session on ([Garmin](garmin.md#the-day-sent-to-garmin)). |
 | `COACHBOX_STATE_FILE` | `/state/state.json` | The state file. |
 | `COACHBOX_HA_URL` | none | Home Assistant, e.g. `http://homeassistant:8123`. With the secret `coachbox_ha_notify_token`, the problems are notified to `COACHBOX_HA_NOTIFY_PHONES` ([Monitoring](monitoring.md#notifications)) and the sessions go to Garmin through its Garmin Connect integration ([Garmin](garmin.md)). |
 | `COACHBOX_HA_NOTIFY_PHONES` | none | The phones notified of each problem ([Monitoring](monitoring.md#notifications)): their Home Assistant services `notify.mobile_app_<device>` (Developer tools > Actions), separated by commas, e.g. `notify.mobile_app_phone_a,notify.mobile_app_phone_b`. None: nothing is notified. |

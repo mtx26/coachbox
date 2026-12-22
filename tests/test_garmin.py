@@ -1,23 +1,29 @@
 """Garmin: a structured session as a Garmin workout (a mapping onto python-garminconnect's
-typed models), the day it is scheduled on, and a pass bringing the Garmin calendar up to date
-through Home Assistant's Garmin Connect integration, simulated (created, unchanged, changed,
-removed, past, already gone, Home Assistant down, Garmin failing, integration needing its
-owner, no integration)."""
+typed models), the day it is scheduled on (where Tempo placed it, else its own), and a pass
+bringing the Garmin calendar up to date through Home Assistant's Garmin Connect integration,
+simulated (created, unchanged, changed, moved by Tempo, removed, past, already gone, Home
+Assistant down, Garmin failing, integration needing its owner, no integration, Tempo unable
+to say where it placed the sessions)."""
 
 import logging
 from datetime import date
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 from fake_ha import FakeHomeAssistant
+from fake_tempo import BEFORE_42, FakeTempo, activity, utc
 
 from coachbox import garmin
 from coachbox.garmin import SETUP, Scheduled, Sync, workout
 from coachbox.service import State
 from coachbox.session import Session
+from coachbox.tempo import Tempo, placements
 
 TODAY = date(2026, 11, 20)  # a Friday
+TZ = ZoneInfo("Europe/Brussels")
+"""``COACHBOX_TIMEZONE``, Tempo's."""
 WAIT = 42.0
 """``COACHBOX_GARMIN_TIMEOUT``, in seconds."""
 
@@ -231,10 +237,37 @@ def test_a_session_without_steps_is_one_step_its_stated_duration_else_the_lap_bu
     ]
 
 
-def test_garmin_gets_the_session_s_own_day_until_tempo_says_where_it_placed_it() -> None:
-    assert garmin.day(session(start_time="18:00", duration_minutes=45)) == date(2026, 11, 26)
-    assert garmin.day(session()) == date(2026, 11, 26)  # flexible: its suggested day
-    assert garmin.day(session(day=None, week="2026-11-23")) is None  # no day: not sent
+def test_garmin_gets_the_day_tempo_placed_the_session_on_else_its_own_day() -> None:
+    placed = date(2026, 11, 27)
+    assert garmin.day(session(), placed) == placed
+    assert garmin.day(session(), None) == date(2026, 11, 26)  # not placed: its suggested day
+    assert garmin.day(session(day=None, week="2026-11-23"), placed) is None  # no day: not sent
+
+
+def test_tempo_s_placements_are_the_local_days_of_its_sessions() -> None:
+    """``list_activities`` (Tempo#42): the day, in Tempo's timezone, of an element's planned
+    start, else of its first session in the plan (done or missed: no longer planned)."""
+    answer = {
+        "activities": [
+            activity("s1", utc("2026-11-26T23:30")),  # 00:30 on the 27th in Brussels
+            activity("s2", utc("2026-11-24T17:00"), state="done"),
+            activity("s3", utc("2026-11-28T09:00"), scheduling="fixed"),  # its own start
+            activity("s4") | {"planned_start": "2026-11-29T18:00"},  # no offset: Tempo's time
+            activity("s5"),  # not placed: to confirm, without its duration
+            activity("s6", utc("2026-11-25T17:00"), source="moodle"),  # not coachbox's
+            {
+                k: v
+                for k, v in activity("s7", utc("2026-11-25T17:00")).items()
+                if k != "external_id"
+            },
+        ]
+    }
+    assert placements(answer, TZ) == {
+        "s1": date(2026, 11, 27),
+        "s2": date(2026, 11, 24),
+        "s3": date(2026, 11, 28),
+        "s4": date(2026, 11, 29),
+    }
 
 
 class Pass:
@@ -242,14 +275,18 @@ class Pass:
 
     def __init__(self, tmp_path: Path) -> None:
         self.ha = FakeHomeAssistant()
-        self.sync = Sync(self.ha.client(), timeout=WAIT)
+        self.tempo = FakeTempo()
+        self.sync = Sync(self.ha.client(), timeout=WAIT, tz=TZ)
         self.path = tmp_path / "state.json"
         self.state = State()
 
     def run(self, today: date = TODAY) -> list[tuple[Any, ...]]:
         """One pass; the calls Garmin received during it."""
         before = len(self.ha.calls)
-        self.sync(self.state, today, lambda: self.state.save(self.path))
+        with self.tempo.client() as http:
+            self.sync(
+                self.state, today, lambda: self.state.save(self.path), Tempo(http, "flexible")
+            )
         saved = State.load(self.path)  # saved as it goes
         assert (saved.garmin, saved.problems) == (self.state.garmin, self.state.problems)
         return self.ha.calls[before:]
@@ -302,6 +339,92 @@ def test_a_changed_session_updates_its_workout_in_place_and_moves_it(passes: Pas
         day=date(2026, 11, 27),
     )
     assert passes.ha.schedules == {103: 101}
+
+
+def test_garmin_follows_the_day_tempo_placed_the_session_on(passes: Pass) -> None:
+    """Read once a pass (Tempo#42): a session Tempo moves is moved in Garmin at the next pass;
+    one Tempo has not placed yet is on its own day."""
+    passes.state.sessions = {"s1": INTERVALS, "s2": session("Footing", "2026-11-24")}
+    passes.tempo.activities = [activity("s1", utc("2026-11-27T17:00")), activity("s2")]
+    assert passes.run() == [
+        ("create", "Footing"),
+        ("schedule", 101, "2026-11-24"),
+        ("create", "Fractionné"),
+        ("schedule", 103, "2026-11-27"),
+    ]
+    passes.tempo.activities = [
+        activity("s1", utc("2026-11-25T17:00")),
+        activity("s2", utc("2026-11-24T06:00")),
+    ]
+    assert passes.run() == [("unschedule", 104), ("schedule", 103, "2026-11-25")]
+    assert passes.tempo.reads == 2
+    status = passes.sync.status
+    assert status is not None and status.error is None
+    # Done the day before its own day: left where it was done.
+    passes.tempo.activities[0] = activity("s1", utc("2026-11-25T17:00"), state="done")
+    assert passes.run(today=date(2026, 11, 26)) == []
+
+
+UNKNOWN = "Garmin: where Tempo placed the sessions is unknown"
+
+
+@pytest.mark.parametrize(
+    ("forbidden", "cause"),
+    [
+        (False, f"RefusedError: {BEFORE_42}"),  # today's Tempo: the source refused
+        (True, "NotAllowedError: Tempo: HTTP 403"),  # the read refused to coachbox's token
+    ],
+)
+def test_until_tempo_42_the_sessions_are_on_their_own_day(
+    passes: Pass, caplog: pytest.LogCaptureFixture, forbidden: bool, cause: str
+) -> None:
+    """Tempo refusing the read (before Tempo#42): said once in the log, never in ``/health``
+    nor notified (expected until Tempo#42 is published)."""
+    passes.state.sessions = {"s1": INTERVALS}
+    passes.tempo.forbidden = forbidden
+    with caplog.at_level(logging.INFO):
+        assert passes.run() == [("create", "Fractionné"), ("schedule", 101, "2026-11-26")]
+        assert passes.run() == []
+    assert [r.getMessage() for r in caplog.records if "Tempo" in r.getMessage()] == [
+        f"{UNKNOWN} ({cause}): each on its own day"
+    ]
+    status = passes.sync.status
+    assert status is not None and status.error is None and passes.state.problems == {}
+    passes.tempo.forbidden = False
+    passes.tempo.activities = [activity("s1", utc("2026-11-27T17:00"))]  # Tempo#42 published
+    assert passes.run() == [("unschedule", 102), ("schedule", 101, "2026-11-27")]
+
+
+@pytest.mark.parametrize(
+    ("broken", "cause"),
+    [
+        ({"down": True}, "TempoUnavailableError: Tempo: HTTP 503"),
+        (
+            {"activities": [activity("s1") | {"planned_start": "vendredi"}]},
+            "ValueError: Invalid isoformat string: 'vendredi'",
+        ),
+    ],
+)
+def test_tempo_unreachable_or_unreadable_leaves_the_garmin_days_as_they_are(
+    passes: Pass, caplog: pytest.LogCaptureFixture, broken: dict[str, Any], cause: str
+) -> None:
+    """Never back to the coach's day and forth again: a session already in the Garmin calendar
+    keeps its day there, one never scheduled goes on its own day."""
+    passes.state.sessions = {"s1": INTERVALS}
+    passes.tempo.activities = [activity("s1", utc("2026-11-27T17:00"))]
+    passes.run()  # on Tempo's day, the 27th
+    for name, value in broken.items():
+        setattr(passes.tempo, name, value)
+    passes.state.sessions["s2"] = session("Footing", "2026-11-24")
+    with caplog.at_level(logging.INFO):
+        assert passes.run() == [("create", "Footing"), ("schedule", 103, "2026-11-24")]
+        assert passes.run() == []
+    assert [r.getMessage() for r in caplog.records if "Tempo" in r.getMessage()] == [
+        f"{UNKNOWN} ({cause}): Garmin keeps the days it has"
+    ]
+    status = passes.sync.status
+    assert status is not None and status.error is None and passes.state.problems == {}
+    assert passes.state.garmin["s1"].day == date(2026, 11, 27)
 
 
 def test_a_removed_session_has_its_workout_deleted_with_its_calendar_entry(passes: Pass) -> None:
@@ -448,6 +571,7 @@ def test_without_the_integration_nothing_is_sent_and_it_is_said_once(
         assert passes.run() == []
         assert passes.run() == []
     assert passes.sync.status is None and passes.state.problems == {}
+    assert passes.tempo.reads == 0  # nothing to place
     assert [r.getMessage() for r in caplog.records if r.name == "coachbox.garmin"] == [
         "Garmin: Home Assistant has no garmin_connect integration loaded: nothing sent"
     ]

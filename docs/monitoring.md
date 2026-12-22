@@ -126,4 +126,7 @@ secret:
   failed (<exception>: <message>)`, `Garmin: removing <id> failed (…)`, `Garmin: Home Assistant
   unavailable (<reason>): nothing sent`, `Garmin: the integration needs its owner in Home
   Assistant (…)`); once, without the integration, `Garmin: Home Assistant has no
-  garmin_connect integration loaded: nothing sent`.
+  garmin_connect integration loaded: nothing sent`; once per cause, `Garmin: where Tempo placed
+  the sessions is unknown (<exception>: <message>): each on its own day` (Tempo refuses the
+  read, before Tempo#42) or `…: Garmin keeps the days it has` (Tempo unreachable, or its answer
+  not understood) ([Garmin](garmin.md#the-day-sent-to-garmin)).
