@@ -14,6 +14,8 @@ One pass runs every `COACHBOX_POLL_INTERVAL` (`python -m coachbox`), or at once 
 7. Each new [problem](monitoring.md#problems) is notified once.
 8. The [runs done](garmin.md#runs-done) that Garmin has are linked to their sessions, shown only.
 
+The [sequence of a pass](model/behaviour.md) shows these calls in order.
+
 ## Mailbox
 
 IMAP, read only. coachbox reads only the e-mails of the last `COACHBOX_LOOKBACK_DAYS`, of at
@@ -107,6 +109,8 @@ renamed at each step:
 | `garmin` | Per id, the session's Garmin workout and calendar entry ([Garmin](garmin.md#no-duplicates)). |
 | `runs` | Per id, the run of Garmin linked to the session, or `null` when its day passed without one ([Garmin](garmin.md#runs-done)). |
 | `problems`, `notified` | What did not reach the planning, and what was notified ([Monitoring](monitoring.md#problems)). |
+
+Their structure, keys and multiplicities: [Data model](model/data.md).
 
 coachbox 0.5's state is read as it is: its sessions, without steps, and what Tempo received.
 At the first pass, only a training with its day, time and duration is sent again, fixed. The

@@ -85,6 +85,7 @@ in Tempo) are in `COACHBOX_LANGUAGE`, French by default. The docs quote the Fren
 | [Configuration](docs/configuration.md) | Reference | Variables, secrets, files, ports, network. |
 | [Operations](docs/operations.md) | How-to | Deploy, upgrade, read everything again, roll back. |
 | [Development](docs/development.md) | How-to | Run the checks, release, add an e-mail type. |
+| [Software model](docs/model/README.md) | Explanation | UML diagrams of the code, by 4+1 view. |
 
 ## Support
 
