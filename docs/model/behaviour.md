@@ -85,6 +85,7 @@ sequenceDiagram
 ```
 
 `_check` refuses a change to a session said in conversation or of a week before the e-mail's;
-`delete_session` refuses a session whose day is past, as `save_session` a past day;
+whoever asks, it refuses to delete or replace a session whose day is past, and `save_session`
+a past day;
 `(service)` is `delete_workout`, `create_workout`, `update_workout`, `unschedule_workout` or
 `schedule_workout` ([Garmin](../garmin.md#no-duplicates)).

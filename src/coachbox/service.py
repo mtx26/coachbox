@@ -227,12 +227,12 @@ def save(
 ) -> Outcome:
     """Save ``session`` (new, or replacing the session ``ref`` whole) and send it to Tempo at
     once, without preview (owner's decision of 21/12, #5). Raises ``ChangeError`` for a
-    session the change may not touch (``_check``) or whose day (or week) is past: it would
-    never reach the planning. Saved in conversation (``mail_week`` None), the session becomes
+    session the change may not touch (``_check``) or whose new day (or week) is past: it
+    would never reach the planning. Saved in conversation (``mail_week`` None), the session becomes
     the person's (``said``), even a coach's: the coach's next e-mail cannot undo their edit."""
     state = State.load(path)
     if ref is not None:
-        _check(state, ref, mail_week)
+        _check(state, ref, mail_week, today)
     if past(session, today):
         raise ChangeError(texts.PAST())
     ref = ref or uuid.uuid4().hex[:12]
@@ -246,33 +246,33 @@ def save(
 def delete(
     path: Path, tempo: Tempo, today: date, ref: str, mail_week: date | None = None
 ) -> Outcome:
-    """Delete the session ``ref`` and remove it from Tempo at once. Raises ``ChangeError`` for
-    a session the change may not touch (``_check``) or whose day (or week) is past: as for a
-    change, it stays in Tempo's history (and its run linked)."""
+    """Delete the session ``ref`` and remove it from Tempo at once (``ChangeError``: a session
+    the change may not touch, ``_check``)."""
     state = State.load(path)
-    _check(state, ref, mail_week)
-    if past(state.sessions[ref], today):
-        raise ChangeError(texts.PAST_KEPT())
+    _check(state, ref, mail_week, today)
     del state.sessions[ref]
     state.said.discard(ref)
     return _deliver_now(state, path, tempo, today, ref, changed=True)
 
 
-def _check(state: State, ref: str, mail_week: date | None) -> None:
-    """Raise ``ChangeError`` unless ``ref`` is known and, for the e-mail pass (``mail_week``:
-    the Monday of the week of the e-mail it reads), a coach's session of that week or later.
-    An e-mail is data, possibly misread or forged: it never changes what the person said in
-    conversation, nor the history (an earlier week) that a removal would take from Tempo."""
+def _check(state: State, ref: str, mail_week: date | None, today: date) -> None:
+    """Raise ``ChangeError`` unless ``ref`` is known, for the e-mail pass (``mail_week``: the
+    Monday of the week of the e-mail it reads) a coach's session of that week or later, and,
+    whoever asks, not past: a past session stays in Tempo's history, with its run, neither
+    deleted nor moved. An e-mail is data, possibly misread or forged: it never changes what the
+    person said in conversation, nor the history (an earlier week) that a removal would take
+    from Tempo."""
     known = state.sessions.get(ref)
     if known is None:
         raise ChangeError(texts.UNKNOWN(ref=ref))
-    if mail_week is None:  # a conversation: every right
-        return
-    if ref in state.said:
-        raise ChangeError(texts.SAID())
-    when = known.day or known.week
-    if when is None or when < mail_week:
-        raise ChangeError(texts.EARLIER_WEEK())
+    if mail_week is not None:
+        if ref in state.said:
+            raise ChangeError(texts.SAID())
+        when = known.day or known.week
+        if when is None or when < mail_week:
+            raise ChangeError(texts.EARLIER_WEEK())
+    if past(known, today):
+        raise ChangeError(texts.PAST_KEPT())
 
 
 def _deliver_now(

@@ -48,8 +48,9 @@ The session goes to the planning **at once, without preview**, and to Garmin at 
 | `problem` | Tempo's refusal with its reason, or Tempo unreachable (the session goes at the next pass). |
 
 A refusal is told in the conversation, never notified as well. In the e-mail pass, Claude is not
-the user: a refusal there is notified. An unknown id, or a session whose day (or week) is past,
-is refused with its reason.
+the user: a refusal there is notified. An unknown id, a session whose day (or week) is past,
+or the replacement of a past session (even by a day to come) is refused with its reason: a past
+session stays in the planning's history, with its run.
 
 ### `delete_session`
 

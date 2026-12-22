@@ -127,7 +127,8 @@ def build(
         aperçu. Sans id : une nouvelle séance ; avec l'id d'une séance (coach_sessions) : elle
         est remplacée en entier (en conversation, elle passe à l'origine conversation : les
         e-mails du coach ne la changent plus). Durée : celle donnée, sinon calculée à partir
-        des étapes. Avec son jour, son heure et une durée, elle est fixe à cette heure ; sinon
+        des étapes. Une séance dont le jour est passé ne se remplace plus (historique du
+        planning). Avec son jour, son heure et une durée, elle est fixe à cette heure ; sinon
         le planning la place ce jour-là, ou dans sa semaine de préférence ce jour-là, selon le
         réglage de coachbox (sans durée, il la garde « à confirmer »). Renvoie l'id, la
         réponse du planning (tempo), ce qu'il a reçu (sent) et le problème éventuel."""

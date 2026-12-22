@@ -65,8 +65,8 @@ or week, is at the earliest the Monday of the e-mail's week. A session said in c
 (origin `conversation`), or an older one, stays visible, read only: the call is refused with
 its reason and nothing changes. A misread or forged e-mail thus touches neither what the user
 said nor the history Tempo received. A session the pass creates has the origin `coach`.
-Whoever asks, a session whose day (or week) is past is never deleted: it stays in Tempo's
-history, with its run ([MCP server](mcp.md#delete_session)).
+Whoever asks, a session whose day (or week) is past is never deleted nor replaced, even by a
+day to come: it stays in Tempo's history, with its run ([MCP server](mcp.md#save_session)).
 
 A session has its kind (training or race), its title, its day (else the week stated), its
 time, its total duration if the coach gives it, its steps if the coach gives them, and its

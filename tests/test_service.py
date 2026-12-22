@@ -992,17 +992,23 @@ PAST_KEPT = "Le jour de cette séance est passé : elle reste dans l'historique 
 
 def test_a_past_session_stays_in_tempo_s_history(box: Box) -> None:
     """Friday 20/11, the coach's session of Monday 16/11 is done or missed: neither the coach's
-    new plan for its week nor a conversation takes it from Tempo, nor its run from Garmin's."""
+    new plan for its week nor a conversation deletes it or moves it, even to a day to come:
+    Tempo keeps it in its history, Garmin its run."""
     monday = Session.model_validate(session("Footing", "2026-11-16"))
     State(
         sessions={"x": monday},
         sent={"x": Sent(element=element("x", "Footing", "2026-11-16"), known=True)},
     ).save(box.path)
-    box.receive("m1", calls(call("delete_session", id="x")), report())
+    later = session("Footing", "2026-11-21")
+    box.receive("m1", calls(call("delete_session", id="x"), saving(later, "x")), report())
     assert box.run() == []
-    assert refusals(box, 1) == [PAST_KEPT]
-    with pytest.raises(ChangeError, match="historique"):
-        box.say(lambda path, tempo: delete(path, tempo, TODAY, "x"))
+    assert refusals(box, 1) == [PAST_KEPT, PAST_KEPT]
+    for edit in (
+        lambda path, tempo: delete(path, tempo, TODAY, "x"),
+        lambda path, tempo: save(path, tempo, TODAY, Session.model_validate(later), "x"),
+    ):
+        with pytest.raises(ChangeError, match="historique"):
+            box.say(edit)
     assert box.api.calls == [] and State.load(box.path).sessions == {"x": monday}
 
 
