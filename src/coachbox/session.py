@@ -19,6 +19,8 @@ from typing import Annotated, Literal, Self
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
+from coachbox import texts
+
 
 def _positive(value: int) -> int:
     if value <= 0:
@@ -32,7 +34,11 @@ Positive = Annotated[int, AfterValidator(_positive)]
 class Pace(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    fastest: Positive = Field(description="Fastest pace, in seconds per km (4:30/km -> 270)")
+    # Seconds per km whatever the person's unit (COACHBOX_DISTANCE_UNIT): the texts convert.
+    fastest: Positive = Field(
+        description="Fastest pace, in seconds per km, even when given per mile (4:30/km or "
+        "7:15/mi -> 270)"
+    )
     slowest: Positive = Field(description="Slowest pace, in seconds per km; one pace: the same")
 
     @model_validator(mode="after")
@@ -64,8 +70,8 @@ class Step(BaseModel):
     )
     seconds: Positive | None = Field(description="Ends after this time, else null")
     meters: Positive | None = Field(
-        description="Ends after this distance, else null; with seconds null too: ends at the "
-        "lap button"
+        description="Ends after this distance, in meters (1 mile -> 1609), else null; with "
+        "seconds null too: ends at the lap button"
     )
     pace: Pace | None = Field(description="Target pace, else null")
     heart_rate: HeartRate | None = Field(description="Target heart rate, else null")
@@ -146,16 +152,6 @@ def minutes(session: Session) -> int | None:
     return math.ceil(total / 60) or None
 
 
-LABELS = {
-    "warmup": "Échauffement",
-    "interval": "Effort",
-    "recovery": "Récupération",
-    "rest": "Repos",
-    "cooldown": "Retour au calme",
-    "other": "Autre",
-}
-
-
 def _clock(seconds: int) -> str:
     hours, rest = divmod(seconds, 3600)
     parts = [f"{hours} h"] if hours else []
@@ -164,23 +160,20 @@ def _clock(seconds: int) -> str:
 
 
 def _range(low: str, high: str, unit: str) -> str:
-    return f"à {low}{unit}" if low == high else f"à {low}-{high}{unit}"
+    return texts.AT(target=f"{low}{unit}" if low == high else f"{low}-{high}{unit}")
 
 
 def _step(step: Step) -> str:
     if step.seconds is not None:
         end = _clock(step.seconds)
     elif step.meters is not None:
-        whole = step.meters > 1000 and step.meters % 1000 == 0  # 1000 m, but 5 km
-        end = f"{step.meters // 1000} km" if whole else f"{step.meters} m"
+        end = texts.distance(step.meters)
     else:
-        end = "jusqu'au bouton Lap"
-    parts = [LABELS[step.type], end]
+        end = texts.LAP()
+    parts = [texts.STEPS[step.type](), end]
     if step.pace is not None:
-        fastest, slowest = (
-            f"{s // 60}:{s % 60:02d}" for s in (step.pace.fastest, step.pace.slowest)
-        )
-        parts.append(_range(fastest, slowest, "/km"))
+        fastest, slowest = (texts.pace(s) for s in (step.pace.fastest, step.pace.slowest))
+        parts.append(_range(fastest, slowest, f"/{texts.UNIT}"))
     if step.heart_rate is not None:
         parts.append(_range(str(step.heart_rate.low), str(step.heart_rate.high), " bpm"))
     line = " ".join(parts)
@@ -188,10 +181,11 @@ def _step(step: Step) -> str:
 
 
 def text(session: Session) -> str:
-    """The session as the planning shows it (French): one line per step, a repeated block on one
-    line (``6 x (…)``), then its notes."""
+    """The session as the planning shows it (``COACHBOX_LANGUAGE``, distances and paces in
+    ``COACHBOX_DISTANCE_UNIT``): one line per step, a repeated block on one line
+    (``6 x (…)``), then its notes."""
     lines: list[str] = []
     for block in session.blocks:
         steps = [_step(step) for step in block.steps]
-        lines += steps if block.repeat == 1 else [f"{block.repeat} x ({' ; '.join(steps)})"]
+        lines += steps if block.repeat == 1 else [f"{block.repeat} x ({texts.THEN().join(steps)})"]
     return "\n\n".join(part for part in ("\n".join(lines), session.notes) if part)

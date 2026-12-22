@@ -39,6 +39,7 @@ from garminconnect.workout import (
 )
 from pydantic import BaseModel
 
+from coachbox import texts
 from coachbox.session import Session, Step, minutes
 from coachbox.tempo import NotAllowedError, RefusedError, Tempo
 
@@ -51,13 +52,9 @@ DOMAIN = "garmin_connect"
 """The integration (cyberjunky/home-assistant-garmin_connect, 3.1.3)."""
 PROBLEM = "garmin"
 """The key of the integration's problem in the state's ``problems``."""
-SETUP = (
-    "L'intégration Garmin Connect de Home Assistant demande une action (compte à reconnecter, "
-    "ou intégration non configurée ou non chargée) : Paramètres > Appareils et services > "
-    "Garmin Connect. Les séances partent ensuite vers Garmin à la passe suivante."
-)
 SETUP_URL = "/config/integrations/integration/garmin_connect"
-"""Home Assistant's page of the integration, which the notification of ``SETUP`` opens."""
+"""Home Assistant's page of the integration, which the notification of its problem
+(``texts.GARMIN_SETUP``) opens."""
 _RELOGIN = ("re-login required", "Not authenticated")
 """How the integration's error says that Garmin refused its tokens (ha-garmin 0.2.2)."""
 _GONE = "failed: 404"
@@ -218,7 +215,8 @@ class Status:
     synced: datetime | None = None
     """When Garmin last matched the sessions (end of a pass with nothing left to send)."""
     error: str | None = None
-    """The last thing that went wrong, in French (kept after a pass that went through)."""
+    """The last thing that went wrong (``coachbox.texts``), kept after a pass that went
+    through."""
     error_at: datetime | None = None
 
     def failed(self, message: str, now: datetime) -> None:
@@ -255,18 +253,14 @@ class Sync:
         each session on the day ``tempo`` placed it on (``day``). A session whose day is past
         is left as it is. Without the integration in Home Assistant, nothing is sent (said once
         in the log). Home Assistant or Garmin unavailable: the rest waits for the next pass. An
-        integration that needs its owner is a problem (``SETUP``, notified once) until a pass
-        goes without it."""
+        integration that needs its owner is a problem (``texts.GARMIN_SETUP``, notified once)
+        until a pass goes without it."""
         try:
             loaded = self._loaded()
         except Exception as exc:  # network, Home Assistant restarting, token refused
             logger.warning("Garmin: Home Assistant unavailable (%s): nothing sent", _reason(exc))
             self.status = self.status or Status()
-            self.status.failed(
-                f"Appel à Home Assistant impossible ({_reason(exc)}) : nouvel essai à la "
-                "prochaine passe.",
-                datetime.now(UTC),
-            )
+            self.status.failed(texts.HA_UNAVAILABLE(reason=_reason(exc)), datetime.now(UTC))
             return
         if not loaded:
             if not self._told:
@@ -284,8 +278,8 @@ class Sync:
             failures = self._send_all(state, today, save, placed)
         except OwnerNeededError as exc:
             logger.warning("Garmin: the integration needs its owner in Home Assistant (%s)", exc)
-            _problem(state, save, SETUP)
-            status.failed(SETUP, datetime.now(UTC))
+            _problem(state, save, texts.GARMIN_SETUP())
+            status.failed(texts.GARMIN_SETUP(), datetime.now(UTC))
             return
         _problem(state, save, None)
         if failures:
@@ -320,7 +314,7 @@ class Sync:
         self, state: "State", today: date, save: Callable[[], None], placed: dict[str, date]
     ) -> list[str]:
         """Remove, then create or change; one session's failure never stops the others.
-        ``placed``: where Tempo placed the sessions. Returns the failures, in French;
+        ``placed``: where Tempo placed the sessions. Returns the failures (``coachbox.texts``);
         ``OwnerNeededError``: all would fail."""
         removed = [
             ref
@@ -344,10 +338,7 @@ class Sync:
                 raise
             except Exception as exc:
                 logger.warning("Garmin: removing %s failed (%s: %s)", ref, type(exc).__name__, exc)
-                failures.append(
-                    f"Retrait d'une séance de Garmin impossible ({_reason(exc)}) : nouvel essai "
-                    "à la prochaine passe ; la séance est dans le journal."
-                )
+                failures.append(texts.GARMIN_REMOVAL_FAILED(reason=_reason(exc)))
                 continue
             del state.garmin[ref]  # its calendar entries went with it
             save()
@@ -361,10 +352,7 @@ class Sync:
                 logger.warning(
                     "Garmin: sending %s (%s) failed (%s: %s)", ref, when, type(exc).__name__, exc
                 )
-                failures.append(
-                    f"Envoi d'une séance à Garmin impossible ({_reason(exc)}) : nouvel essai à "
-                    "la prochaine passe ; la séance est dans le journal."
-                )
+                failures.append(texts.GARMIN_SENDING_FAILED(reason=_reason(exc)))
         return failures
 
     def _send(

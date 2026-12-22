@@ -38,7 +38,7 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
-from coachbox import coach, garmin
+from coachbox import coach, garmin, texts
 from coachbox.claude import Claude, Effort
 from coachbox.coach import CoachDays
 from coachbox.mail import Mailbox
@@ -146,6 +146,12 @@ class Settings(BaseSettings):
     garmin_runs_days: int = Field(DAYS, gt=0)
     """The sessions of the last days, today included, linked to the runs of their day that
     Home Assistant's Garmin Connect integration lists (its latest 10 activities)."""
+    language: texts.Language = "fr"
+    """The language of the texts coachbox emits (``coachbox.texts``): the problems, ``/health``,
+    the MCP tools' refusals, the sessions' text in Tempo."""
+    distance_unit: texts.Unit = "km"
+    """The unit of the distances and paces in those texts and of the runs shown; the sessions
+    keep meters and seconds per km."""
     since: AwareDatetime | None = None
     """Optional, ISO 8601 with its offset: an e-mail sent before (``Date`` header) is never
     read, e.g. the e-mails an earlier reader already imported (docs/configuration.md)."""
@@ -189,6 +195,7 @@ def secret(value: SecretStr | None) -> str | None:
 def main() -> None:  # pragma: no cover - process loop, the pass is tested
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     settings = Settings()
+    texts.use(settings.language, settings.distance_unit)  # before any text is written
     tz = ZoneInfo(settings.timezone)
     mailbox = Mailbox(
         settings.imap_host,
@@ -276,7 +283,7 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
                         runs,
                     )
                 except Exception as exc:
-                    health.failure = f"La passe a échoué ({type(exc).__name__})."
+                    health.failure = texts.PASS_FAILED(error=type(exc).__name__)
                     raise
                 finally:
                     health.finished = datetime.now(UTC)

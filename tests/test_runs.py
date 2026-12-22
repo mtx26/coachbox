@@ -104,6 +104,18 @@ def test_a_run_is_linked_to_the_session_of_its_day(box: Box) -> None:
     )
 
 
+@pytest.mark.usefixtures("english_miles")
+def test_a_run_s_distance_is_shown_in_the_unit_set(box: Box) -> None:
+    """Kept in km, shown in miles under the key ``mi``."""
+    box.state.sessions = {"mon": session("Footing", MONDAY)}
+    box.ha.activities = [activity(1, "2026-11-16T17:30:00+00:00")]
+    assert box.link()["mon"] == (
+        True,
+        {"id": 1, "start": "2026-11-16T18:30:00+01:00", "minutes": 50, "mi": 6.21},
+    )
+    assert box.state.runs["mon"] is not None and box.state.runs["mon"].km == 10.0
+
+
 def test_the_day_is_that_of_the_garmin_calendar(box: Box) -> None:
     """The integration keeps no link from an activity to its workout: the day the workout was
     on the watch, in the Garmin calendar, is the key."""

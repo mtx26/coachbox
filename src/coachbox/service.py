@@ -18,19 +18,20 @@ The state (a JSON file in the service's volume) keeps:
 - ``garmin``: per external id, the session's Garmin workout and calendar entry;
 - ``runs``: per external id, the run of Garmin linked to the session, or None (its day passed
   without one);
-- ``problems``: what the coach sent that did not reach the planning, in French for the user
-  (each one notified once, ``notified``, its notification cleared once it is gone): an e-mail
-  Claude could not read (until it is read), a session without a clear day or week, a session
-  Tempo refused (until it accepts it or the session is removed) or refused to remove, Home
-  Assistant's Garmin integration needing its owner (``garmin``).
+- ``problems``: what the coach sent that did not reach the planning, for the user
+  (``coachbox.texts``; each one notified once, ``notified``, its notification cleared once it
+  is gone): an e-mail Claude could not read (until it is read), a session without a clear day
+  or week, a session Tempo refused (until it accepts it or the session is removed) or refused
+  to remove, Home Assistant's Garmin integration needing its owner (``garmin``).
 
 Tempo receives what differs: a new or changed element (``create_event``; a change of
-``COACHBOX_COACH_DAYS`` changes it too), a removed one (``delete_event``). Tempo unavailable:
-the rest waits for the next pass. A refusal (422) is logged with Tempo's reason and not sent
-again until the session changes. A session whose day is past is not sent; without a day, a
-training is sent flexible in the week the coach states (not sent once that week is past), any
-other session is not kept. A training with a day never starts before the end of the sessions
-of its week on earlier days that Tempo has (``after``).
+``COACHBOX_COACH_DAYS``, ``COACHBOX_LANGUAGE`` or ``COACHBOX_DISTANCE_UNIT`` changes it too),
+a removed one (``delete_event``). Tempo unavailable: the rest waits for the next pass. A
+refusal (422) is logged with Tempo's reason and not sent again until the session changes. A
+session whose day is past is not sent; without a day, a training is sent flexible in the week
+the coach states (not sent once that week is past), any other session is not kept. A training
+with a day never starts before the end of the sessions of its week on earlier days that Tempo
+has (``after``).
 """
 
 import logging
@@ -43,7 +44,7 @@ from typing import Any, Protocol
 from mcp.server.mcpserver import MCPServer
 from pydantic import BaseModel, Field, field_validator
 
-from coachbox import coach, garmin
+from coachbox import coach, garmin, texts
 from coachbox.claude import Claude, ClaudeUnavailableError
 from coachbox.coach import Report
 from coachbox.garmin import Scheduled, Sync
@@ -111,13 +112,13 @@ class Mailbox(Protocol):
 
 
 def _mail(mail: Mail) -> str:
-    return f"E-mail du coach du {mail.sent:%d/%m} « {mail.subject} »"
+    return texts.MAIL(sent=mail.sent, subject=mail.subject)
 
 
 def _session(session: Session) -> str:
-    when = session.day or session.week
-    week = "semaine du " if session.day is None else ""
-    return f"Séance du coach « {session.title} » ({week}{when:%d/%m})"
+    if session.day is None:
+        return texts.SESSION_OF_WEEK(title=session.title, day=session.week)
+    return texts.SESSION(title=session.title, day=session.day)
 
 
 def past(session: Session, today: date) -> bool:
@@ -143,9 +144,7 @@ def deliver(state: State, tempo: Tempo, today: date, save: Callable[[], None]) -
                 answers[ref] = "refused"
                 logger.warning("Tempo refused to remove %s: %s", ref, exc)
                 title = state.sent[ref].element.get("title")
-                state.problems[ref] = (
-                    f"Séance du coach « {title} » : le planning a refusé de la retirer ({exc})."
-                )
+                state.problems[ref] = texts.REFUSED_REMOVAL(title=title, reason=exc)
         del state.sent[ref]
         save()
     dated = sorted((s.day, ref) for ref, s in state.sessions.items() if s.day is not None)
@@ -180,19 +179,16 @@ def deliver(state: State, tempo: Tempo, today: date, save: Callable[[], None]) -
             answers[ref] = "refused"
             logger.warning("Tempo refused %s: %s", ref, exc)
             known = previous is not None and previous.known
-            state.problems[ref] = (
-                f"{_session(session)} : le planning a refusé sa modification ({exc}) ; il garde "
-                "la version d'avant."
-                if known
-                else f"{_session(session)} : le planning l'a refusée ({exc})."
-            )
+            refused = texts.REFUSED_CHANGE if known else texts.REFUSED
+            state.problems[ref] = refused(session=_session(session), reason=exc)
         state.sent[ref] = Sent(element=element, known=known)
         save()
     return answers
 
 
 class ChangeError(ValueError):
-    """A change asked in conversation that cannot be made, with its reason in French."""
+    """A change asked in conversation that cannot be made, with its reason
+    (``coachbox.texts``)."""
 
 
 class Outcome(BaseModel):
@@ -205,7 +201,7 @@ class Outcome(BaseModel):
     sent: dict[str, Any] | None
     """The element Tempo was last sent for this session, if any."""
     problem: str | None
-    """Why the session is not (or not as saved) in the planning, in French."""
+    """Why the session is not (or not as saved) in the planning (``coachbox.texts``)."""
     changed: bool = Field(exclude=True)
     """Whether the call changed something (the tools' ``_meta`` ``lia/changed``): the session
     saved or deleted, whatever Tempo did with it, or what Tempo was sent."""
@@ -228,7 +224,7 @@ def save(
     if ref is not None:
         _check(state, ref, mail_week)
     if past(session, today):
-        raise ChangeError("Le jour de cette séance est passé : elle n'irait pas au planning.")
+        raise ChangeError(texts.PAST())
     ref = ref or uuid.uuid4().hex[:12]
     changed = state.sessions.get(ref) != session or (mail_week is None and ref not in state.said)
     state.sessions[ref] = session
@@ -256,20 +252,14 @@ def _check(state: State, ref: str, mail_week: date | None) -> None:
     conversation, nor the history (an earlier week) that a removal would take from Tempo."""
     known = state.sessions.get(ref)
     if known is None:
-        raise ChangeError(f"Séance inconnue : {ref}.")
+        raise ChangeError(texts.UNKNOWN(ref=ref))
     if mail_week is None:  # a conversation: every right
         return
     if ref in state.said:
-        raise ChangeError(
-            "Séance dite en conversation : un e-mail du coach ne peut ni la remplacer ni la "
-            "supprimer."
-        )
+        raise ChangeError(texts.SAID())
     when = known.day or known.week
     if when is None or when < mail_week:
-        raise ChangeError(
-            "Séance d'une semaine antérieure à celle de l'e-mail : un e-mail du coach ne peut ni "
-            "la remplacer ni la supprimer."
-        )
+        raise ChangeError(texts.EARLIER_WEEK())
 
 
 def _deliver_now(
@@ -286,7 +276,7 @@ def _deliver_now(
         answers = deliver(state, tempo, today, lambda: state.save(path))
     except TempoUnavailableError as exc:
         logger.warning("%s: the rest waits for the next pass", exc)
-        unreachable = f"Le planning est injoignable ({exc}) : la séance part à la prochaine passe."
+        unreachable = texts.TEMPO_LATER(reason=exc)
     if ref in state.problems:
         state.notified[ref] = state.problems[ref]
     state.save(path)
@@ -349,8 +339,8 @@ def run_once(
     ``status``), then notify the new problems with ``notify`` (if given), then link the runs
     of Garmin to the sessions with ``runs`` (if given; shown only). ``tools`` gives the pass's
     MCP server for an e-mail of the week of a Monday: it changes only the coach's sessions
-    from that week on (``_check``). Returns what kept the pass from going through (in French,
-    for ``/health``), None when nothing did; a mailbox failure raises."""
+    from that week on (``_check``). Returns what kept the pass from going through (for
+    ``/health``), None when nothing did; a mailbox failure raises."""
     failures: list[str] = []
     for mail in mailbox.fetch(today - lookback, today):
         before = State.load(path)
@@ -368,19 +358,13 @@ def run_once(
             # know the random ids its calls gave them. The delivery at the end of the pass
             # takes back from Tempo what they sent.
             state.sessions = before.sessions
-            state.problems[mail.id] = (
-                f"{_mail(mail)} : Claude n'a pas pu le lire. Il sera relu à la prochaine passe "
-                f"(tant qu'il a moins de {lookback.days} jours) ; les e-mails suivants attendent."
-            )
+            state.problems[mail.id] = texts.UNREAD(mail=_mail(mail), days=lookback.days)
             state.save(path)
-            failures.append(f"Claude n'a pas pu lire un e-mail du coach : {exc}.")
+            failures.append(texts.CLAUDE_FAILED(reason=exc))
             break
         state = _told_by_notification(before, path)
         for number, title in enumerate(report.unclear, start=1):
-            state.problems[f"{mail.id}#{number}"] = (
-                f"{_mail(mail)} : la séance « {title} » n'a pas de jour clair ; elle n'est pas "
-                "envoyée au planning."
-            )
+            state.problems[f"{mail.id}#{number}"] = texts.UNCLEAR(mail=_mail(mail), title=title)
         state.read.append(mail.id)
         state.problems.pop(mail.id, None)
         state.save(path)
@@ -394,7 +378,7 @@ def run_once(
         deliver(state, tempo, today, lambda: state.save(path))
     except TempoUnavailableError as exc:
         logger.warning("%s: the rest waits for the next pass", exc)
-        failures.append(f"Le planning est injoignable ({exc}).")
+        failures.append(texts.TEMPO_UNREACHABLE(reason=exc))
     if to_garmin is not None:
         to_garmin(state, today, lambda: state.save(path), tempo)
     if notify is not None:

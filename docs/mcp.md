@@ -29,7 +29,7 @@ origin (`origin`: `coach` or `conversation`), their steps, whether the planning 
 | Field | Content |
 |---|---|
 | `done` | `true`: a run of its day is linked; `false`: its day is past without one; `null`: not known, or not yet. |
-| `run` | The run linked, else `null`: `id` (Garmin's activity id), `start` (local, with its offset), `minutes`, `km`. |
+| `run` | The run linked, else `null`: `id` (Garmin's activity id), `start` (local, with its offset), `minutes`, `km` (`mi` with `COACHBOX_DISTANCE_UNIT=mi`). |
 
 ### `save_session`
 

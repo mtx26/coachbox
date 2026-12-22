@@ -77,7 +77,8 @@ The integration takes Garmin's workout JSON. coachbox builds it with the typed w
 | No `blocks` | One step `other`: the stated duration (`time`), else until the Lap button. |
 | [Duration](sessions.md#duration) | The estimated duration; 0 when unknown. |
 
-Steps and repeat groups are numbered in order (`stepOrder`).
+Steps and repeat groups are numbered in order (`stepOrder`). Garmin receives meters and m/s
+whatever `COACHBOX_DISTANCE_UNIT`: the watch shows them in its own unit.
 
 ### The day sent to Garmin
 
@@ -161,7 +162,7 @@ the workout it followed, so the workout sent to Garmin cannot tell which run was
 
 | `done` | `run` | When |
 |---|---|---|
-| `true` | The run: `id` (Garmin's activity id), `start` (local, with its offset), `minutes`, `km` | A run of its day is linked. |
+| `true` | The run: `id` (Garmin's activity id), `start` (local, with its offset), `minutes`, `km` (`mi` with `COACHBOX_DISTANCE_UNIT=mi`) | A run of its day is linked. |
 | `false` | `null` | Its day is past and no run of that day was left for it. |
 | `null` | `null` | Not known: its day is today without a run yet, or to come, or older than the window when coachbox looked; or the sensor could not be read. |
 

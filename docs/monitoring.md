@@ -5,7 +5,7 @@ Reference of the problems, the notifications, `/health` and the log lines.
 ## Problems
 
 coachbox keeps in its state (`problems`) what the coach sent that did not reach the planning,
-and why, in French:
+and why, in `COACHBOX_LANGUAGE` (French by default, quoted here):
 
 - an e-mail Claude could not read: « E-mail du coach du 20/11 « objet » : Claude n'a pas pu le
   lire. Il sera relu à la prochaine passe (…) ». The problem goes when the e-mail is read at a
@@ -94,10 +94,10 @@ answered. The log has the details.
 | Field | Value |
 |---|---|
 | `status` | `ok` (200) or `error` (503). |
-| `problem` | `null`, or the reason for 503, in French (next table). |
+| `problem` | `null`, or the reason for 503, in `COACHBOX_LANGUAGE` (next table). |
 | `garmin` | `null` when nothing goes to Garmin: no Home Assistant, `COACHBOX_GARMIN=false`, or no Garmin integration loaded at the last pass ([Garmin](garmin.md#without-the-integration)); also before the first pass. Otherwise an object (below). |
 | `garmin.synced` | End of the last pass after which Garmin matched the sessions: nothing left to send. `null` before the first. |
-| `garmin.error` | The last Garmin error, in French, without the session it concerns ([Garmin](garmin.md#failures)). It stays after a later pass succeeds. |
+| `garmin.error` | The last Garmin error, in `COACHBOX_LANGUAGE`, without the session it concerns ([Garmin](garmin.md#failures)). It stays after a later pass succeeds. |
 | `garmin.error_at` | The time of `garmin.error`. |
 
 Compare `garmin.error_at` with `garmin.synced` to know whether the error is still current.
