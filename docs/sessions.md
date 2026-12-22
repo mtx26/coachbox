@@ -24,12 +24,12 @@ Each block is repeated `repeat` times (1: once) with its `steps`. A step has:
 | `seconds` | Ends after this time, or `null`. |
 | `meters` | Ends after this distance in meters, or `null`. Both `null`: ends at the Lap button. |
 | `pace` | Target pace, `fastest` and `slowest` in seconds per km, or `null`. |
+| `heart_rate` | Target heart rate, `low` and `high` in beats per minute, or `null`. |
+| `description` | What the step adds in words, or empty. |
 
 Meters and seconds per km whatever `COACHBOX_DISTANCE_UNIT`: a pace given per mile is converted
 (7:15/mi -> 270), and only the [readable text](#readable-text) and the runs shown are in
 miles.
-| `heart_rate` | Target heart rate, `low` and `high` in beats per minute, or `null`. |
-| `description` | What the step adds in words, or empty. |
 
 The steps follow the workout models of
 [python-garminconnect](https://github.com/cyberjunky/python-garminconnect) 0.3.22, so that the

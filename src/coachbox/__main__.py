@@ -45,7 +45,7 @@ from coachbox.mail import Mailbox
 from coachbox.notify import Notifier
 from coachbox.runs import DAYS, Runs
 from coachbox.server import Health, app, build
-from coachbox.service import LOOKBACK, Outcome, run_once
+from coachbox.service import LOOKBACK, Outcome, State, run_once
 from coachbox.tempo import Tempo
 
 logger = logging.getLogger("coachbox")
@@ -265,8 +265,9 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
             # The pass's own tools change at once: the pass already holds the lock.
             return build(settings.state_file, write_now, mail_week=week)
 
-        def run_pass() -> None:
+        def run_pass() -> tuple[State, State]:
             with lock:
+                before = State.load(settings.state_file)
                 today = datetime.now(tz).date()
                 try:
                     health.failure = run_once(
@@ -288,6 +289,7 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
                 finally:
                     health.finished = datetime.now(UTC)
                     health.garmin = None if to_garmin is None else to_garmin.status
+                return before, State.load(settings.state_file)
 
         def loop() -> None:
             while not stop.is_set():

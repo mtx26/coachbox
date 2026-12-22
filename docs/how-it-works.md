@@ -65,6 +65,8 @@ or week, is at the earliest the Monday of the e-mail's week. A session said in c
 (origin `conversation`), or an older one, stays visible, read only: the call is refused with
 its reason and nothing changes. A misread or forged e-mail thus touches neither what the user
 said nor the history Tempo received. A session the pass creates has the origin `coach`.
+Whoever asks, a session whose day (or week) is past is never deleted: it stays in Tempo's
+history, with its run ([MCP server](mcp.md#delete_session)).
 
 A session has its kind (training or race), its title, its day (else the week stated), its
 time, its total duration if the coach gives it, its steps if the coach gives them, and its
@@ -109,6 +111,7 @@ renamed at each step:
 | `garmin` | Per id, the session's Garmin workout and calendar entry ([Garmin](garmin.md#no-duplicates)). |
 | `runs` | Per id, the run of Garmin linked to the session, or `null` when its day passed without one ([Garmin](garmin.md#runs-done)). |
 | `problems`, `notified` | What did not reach the planning, and what was notified ([Monitoring](monitoring.md#problems)). |
+| `unremoved` | Per id, the day of a deleted session Tempo refused to remove: its problem goes once that day is past. |
 
 Their structure, keys and multiplicities: [Data model](model/data.md).
 

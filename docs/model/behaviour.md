@@ -2,7 +2,8 @@
 
 What one pass does, in order: `service.run_once`, every `COACHBOX_POLL_INTERVAL` or at once by
 `check_mail`. One lock lets one pass or one change from Lia or claude.ai run at a time, so they
-never write the state together. Each answer is saved in the [state](data.md) at once.
+never write the state together; `check_mail` reads the state before and after its pass under
+that lock. Each answer is saved in the [state](data.md) at once.
 
 ```mermaid
 sequenceDiagram
@@ -47,6 +48,7 @@ sequenceDiagram
         C-->>P: Report(unclear)
         Note over P: e-mail added to read,<br/>each unclear title a problem
     end
+    Note over P: the problems of the e-mails no longer fetched go
     loop each element that differs from sent: removed ones, then by day
         alt session gone and Tempo has it
             P->>Tempo: delete_event(source, external_id)
@@ -55,6 +57,7 @@ sequenceDiagram
         end
         Tempo-->>P: outcome, or 422 refused: a problem
     end
+    Note over P: the problems of past sessions go,<br/>refused removals (unremoved) included
     opt Garmin through Home Assistant
         P->>S: to_garmin(state, today, save, tempo)
         S->>HA: GET /api/config
@@ -82,5 +85,6 @@ sequenceDiagram
 ```
 
 `_check` refuses a change to a session said in conversation or of a week before the e-mail's;
+`delete_session` refuses a session whose day is past, as `save_session` a past day;
 `(service)` is `delete_workout`, `create_workout`, `update_workout`, `unschedule_workout` or
 `schedule_workout` ([Garmin](../garmin.md#no-duplicates)).

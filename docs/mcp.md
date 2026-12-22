@@ -55,12 +55,14 @@ is refused with its reason.
 
 Deletes the session `id` and removes it from the planning at once (`tempo`: `deleted`, or
 `kept` if the user changed it in Tempo, which keeps it and tells them). Its Garmin workout is
-removed at the next pass.
+removed at the next pass. An unknown id, or a session whose day (or week) is past, is refused
+with its reason: a past session stays in the planning's history, with its run.
 
 ### `check_mail`
 
-A pass at once, the same as the regular ones (never two at a time). The result gives the number
-of new e-mails read and the sessions. Claude reads each new e-mail (up to `COACHBOX_CLAUDE_TIMEOUT`
+A pass at once, the same as the regular ones (never two at a time): asked during a regular
+pass, it runs after it. The result gives the number of new e-mails its own pass read and the
+sessions. Claude reads each new e-mail (up to `COACHBOX_CLAUDE_TIMEOUT`
 each): Lia's
 call (120 s by default) may time out before the pass ends, which goes on; `coach_sessions` then
 gives its result.

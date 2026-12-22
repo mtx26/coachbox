@@ -15,6 +15,7 @@ classDiagram
         said: set~str~
         problems: dict~str, str~
         notified: dict~str, str~
+        unremoved: dict~str, date~
         load(path)$ State
         save(path)
     }
@@ -55,8 +56,8 @@ classDiagram
     Sent "0..1" -- "0..1" Session : same id
     Scheduled "0..1" -- "0..1" Session : same id
     Run "0..1" -- "0..1" Session : same id
-    note for State "said: ids of sessions said in conversation, a subset of sessions<br>problems: by Message-ID, Message-ID and number,<br>session id, or garmin<br>runs: an id maps to null when its day passed without a run"
+    note for State "said: ids of sessions said in conversation, a subset of sessions<br>problems: by Message-ID, Message-ID and number,<br>session id, or garmin<br>unremoved: ids of deleted sessions Tempo refused to remove<br>runs: an id maps to null when its day passed without a run"
 ```
 
-`service` writes `read`, `sessions`, `said`, `sent`, `problems` and `notified`; `garmin.Sync`
+`service` writes `read`, `sessions`, `said`, `sent`, `problems`, `notified` and `unremoved`; `garmin.Sync`
 writes `garmin`; `runs.link` writes `runs`.

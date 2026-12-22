@@ -597,6 +597,38 @@ def test_a_refused_session_whose_day_is_past_is_no_longer_a_problem(box: Box) ->
     assert problems(box) == {}
 
 
+def test_a_refused_removal_is_a_problem_until_its_day_is_past(box: Box) -> None:
+    box.receive("m1", calls(saving(session("Footing", "2026-11-25"))), report())
+    box.run()
+    ref = box.ids()["Footing"]
+    box.api.refused[ref] = "élément verrouillé"
+    box.receive("m2", calls(call("delete_session", id=ref)), report())
+    box.run()
+    assert list(problems(box)) == [ref] and box.phones.notified == [problems(box)[ref]]
+    state = State.load(box.path)
+    for day, left in ((date(2026, 11, 25), [ref]), (date(2026, 11, 26), [])):
+        with box.http() as http:
+            deliver(state, Tempo(http, box.days), day, lambda: state.save(box.path))
+        assert list(problems(box)) == left
+    assert box.api.calls[1:] == []  # the removal is never sent again
+
+
+def test_the_problems_of_an_e_mail_go_once_it_leaves_the_mailbox_window(box: Box) -> None:
+    """Out of the window, an e-mail is never read again: nothing more to do about it."""
+    box.api.refused["*"] = "fenêtre trop courte"
+    box.receive("m1", calls(saving(session("Footing", "2026-11-25"))), report("Côtes"))
+    box.run()
+    box.receive("m2", error(529, "overloaded_error"))
+    box.run()
+    footing = box.ids()["Footing"]
+    assert sorted(problems(box)) == sorted([footing, "m1#1", "m2"])
+    box.mails.clear()  # both older than COACHBOX_LOOKBACK_DAYS now
+    box.run()
+    assert list(problems(box)) == [footing]  # a session's problem goes with the session
+    assert sorted(box.phones.cleared) == sorted([notify.tag("m1#1"), notify.tag("m2")])
+    assert list(State.load(box.path).notified) == [footing]
+
+
 def test_a_problem_is_notified_to_each_phone_in_the_format_of_the_companion_app() -> None:
     """Each phone's ``notify.mobile_app_*`` service: grouped ``coach``, tagged with the
     problem's identity (a new reason replaces its notification, its end clears it), ``active``
@@ -871,12 +903,12 @@ def test_an_e_mail_never_changes_a_session_said_in_conversation(box: Box) -> Non
 def test_an_e_mail_changes_the_coach_s_sessions_only_from_the_week_it_was_sent(box: Box) -> None:
     """Sent on Thursday 12/11: the week of Monday 9/11 on, never the history before."""
     old = Session.model_validate(session("Côtes", "2026-11-06"))
-    last = Session.model_validate(session("Footing", "2026-11-10"))
+    last = Session.model_validate(session("Footing", "2026-11-20"))
     State(
         sessions={"m0#1": old, "m0#2": last},
         sent={
             "m0#1": Sent(element=element("m0#1", "Côtes", "2026-11-06"), known=True),
-            "m0#2": Sent(element=element("m0#2", "Footing", "2026-11-10"), known=True),
+            "m0#2": Sent(element=element("m0#2", "Footing", "2026-11-20"), known=True),
         },
     ).save(box.path)
     box.receive(
@@ -917,9 +949,9 @@ def test_the_week_of_an_e_mail_starts_on_its_monday(box: Box) -> None:
     sunday = Session.model_validate(session("Côtes", "2026-11-15"))
     monday = Session.model_validate(session("Footing", "2026-11-16"))
     State(sessions={"sunday": sunday, "monday": monday}).save(box.path)
-    with pytest.raises(ChangeError, match="antérieure"):
-        box.say(lambda path, tempo: delete(path, tempo, TODAY, "sunday", MONDAY))
-    box.say(lambda path, tempo: delete(path, tempo, TODAY, "monday", MONDAY))
+    with pytest.raises(ChangeError, match="antérieure"):  # read on that Monday
+        box.say(lambda path, tempo: delete(path, tempo, MONDAY, "sunday", MONDAY))
+    box.say(lambda path, tempo: delete(path, tempo, MONDAY, "monday", MONDAY))
     weekly = said("Côtes", None, week="2026-11-18")  # a date of the e-mail's week
     with pytest.raises(ChangeError, match="antérieure"):
         box.say(lambda path, tempo: save(path, tempo, TODAY, weekly, "sunday", MONDAY))
@@ -953,6 +985,25 @@ def test_an_e_mail_replaces_and_deletes_the_coach_s_sessions_of_its_week(box: Bo
     ]
     state = State.load(box.path)
     assert list(state.sessions) == [footing] and state.said == set()  # still the coach's
+
+
+PAST_KEPT = "Le jour de cette séance est passé : elle reste dans l'historique du planning."
+
+
+def test_a_past_session_stays_in_tempo_s_history(box: Box) -> None:
+    """Friday 20/11, the coach's session of Monday 16/11 is done or missed: neither the coach's
+    new plan for its week nor a conversation takes it from Tempo, nor its run from Garmin's."""
+    monday = Session.model_validate(session("Footing", "2026-11-16"))
+    State(
+        sessions={"x": monday},
+        sent={"x": Sent(element=element("x", "Footing", "2026-11-16"), known=True)},
+    ).save(box.path)
+    box.receive("m1", calls(call("delete_session", id="x")), report())
+    assert box.run() == []
+    assert refusals(box, 1) == [PAST_KEPT]
+    with pytest.raises(ChangeError, match="historique"):
+        box.say(lambda path, tempo: delete(path, tempo, TODAY, "x"))
+    assert box.api.calls == [] and State.load(box.path).sessions == {"x": monday}
 
 
 def test_a_coach_s_session_changed_in_conversation_becomes_the_person_s(box: Box) -> None:

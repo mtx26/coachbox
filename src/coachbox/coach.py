@@ -135,3 +135,11 @@ def element(
     if session.day is None:  # Tempo takes a suggested time only with a suggested day
         return body
     return body | {"suggested_day": day.isoformat()} | ({"suggested_time": clock} if clock else {})
+
+
+def last_day(element: dict[str, Any]) -> date:
+    """The day of the session that ``element`` sends (``element``'s): its start's or its
+    suggested day, else the last of its window (a week, or the day of a race)."""
+    if day := element.get("suggested_day") or element.get("start"):
+        return date.fromisoformat(day[:10])
+    return date.fromisoformat(element["window_end"][:10]) - timedelta(days=1)
