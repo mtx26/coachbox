@@ -16,10 +16,10 @@ The state (a JSON file in the service's volume) keeps:
 - ``sent``: per external id, the last element sent to Tempo and whether Tempo has it;
 - ``garmin``: per external id, the session's Garmin workout and calendar entry;
 - ``problems``: what the coach sent that did not reach the planning, in French for the user
-  (each one notified once, ``notified``): an e-mail Claude could not read (until it is read),
-  a session without a clear day or week, a session Tempo refused (until it accepts it or the
-  session is removed) or refused to remove, Home Assistant's Garmin integration needing its
-  owner (``garmin``).
+  (each one notified once, ``notified``, its notification cleared once it is gone): an e-mail
+  Claude could not read (until it is read), a session without a clear day or week, a session
+  Tempo refused (until it accepts it or the session is removed) or refused to remove, Home
+  Assistant's Garmin integration needing its owner (``garmin``).
 
 Tempo receives what differs: a new or changed element (``create_event``; a change of
 ``COACHBOX_COACH_DAYS`` changes it too), a removed one (``delete_event``). Tempo unavailable:
@@ -40,17 +40,19 @@ from typing import Any, Protocol
 from mcp.server.mcpserver import MCPServer
 from pydantic import BaseModel, Field, field_validator
 
-from coachbox import coach
+from coachbox import coach, garmin
 from coachbox.claude import Claude, ClaudeUnavailableError
 from coachbox.coach import Report
 from coachbox.garmin import Scheduled, Sync
 from coachbox.mail import Mail
+from coachbox.notify import tag
 from coachbox.session import Session
 from coachbox.tempo import RefusedError, Tempo, TempoUnavailableError
 
 logger = logging.getLogger(__name__)
 LOOKBACK = timedelta(days=14)
-"""E-mails searched: those received during the last 14 days."""
+"""E-mails searched: those received during the last 14 days, by default
+(``COACHBOX_LOOKBACK_DAYS``)."""
 
 
 class Sent(BaseModel):
@@ -291,19 +293,34 @@ def _deliver_now(
     )
 
 
-def notify_problems(state: State, notify: Callable[[str], None]) -> None:
-    """Notify each new problem (or new reason) once; a failed notification is retried at the
-    next pass."""
+class Notify(Protocol):
+    """The phones (``coachbox.notify.Notifier``)."""
+
+    def __call__(self, message: str, tag: str, url: str | None) -> None: ...
+
+    def clear(self, tag: str) -> None: ...
+
+
+def notify_problems(state: State, notify: Notify) -> None:
+    """Notify each new problem (or new reason) once, tagged with its identity (``tag``): the
+    Garmin integration's with the page that repairs it. Clear the notification of a problem
+    that is gone. A failed call is retried at the next pass."""
     for ref, message in state.problems.items():
         if state.notified.get(ref) == message:
             continue
         try:
-            notify(message)
+            notify(message, tag(ref), garmin.SETUP_URL if ref == garmin.PROBLEM else None)
         except Exception as exc:  # Home Assistant unreachable, ...: retried at the next pass
             logger.warning("notification failed: %s", type(exc).__name__)
             continue
         state.notified[ref] = message
-    state.notified = {ref: m for ref, m in state.notified.items() if ref in state.problems}
+    for ref in [ref for ref in state.notified if ref not in state.problems]:
+        try:
+            notify.clear(tag(ref))
+        except Exception as exc:  # retried at the next pass
+            logger.warning("clearing a notification failed: %s", type(exc).__name__)
+            continue
+        del state.notified[ref]
 
 
 def run_once(
@@ -313,26 +330,28 @@ def run_once(
     tempo: Tempo,
     path: Path,
     today: date,
-    notify: Callable[[str], None] | None = None,
+    notify: Notify | None = None,
     to_garmin: Sync | None = None,
+    lookback: timedelta = LOOKBACK,
+    instruction: str = coach.INSTRUCTION,
 ) -> str | None:
     """Read the new e-mails with Claude, whose tools write the state and Tempo (stopping at the
     first e-mail it could not read), bring Tempo up to date with what waits, then Garmin with
-    ``to_garmin`` (if given; its outcome is its own ``status``), then notify the new problems
-    with ``notify`` (if given). ``tools`` gives the pass's MCP server for an e-mail of the
-    week of a Monday: it changes only the coach's sessions from that week on (``_check``).
-    Returns what kept the pass from going through (in French, for ``/health``), None when
-    nothing did; a mailbox failure raises."""
+    ``to_garmin`` (if given; it reads where Tempo placed the sessions; its outcome is its own
+    ``status``), then notify the new problems with ``notify`` (if given). ``tools`` gives the
+    pass's MCP server for an e-mail of the week of a Monday: it changes only the coach's
+    sessions from that week on (``_check``). Returns what kept the pass from going through (in
+    French, for ``/health``), None when nothing did; a mailbox failure raises."""
     failures: list[str] = []
-    for mail in mailbox.fetch(today - LOOKBACK, today):
+    for mail in mailbox.fetch(today - lookback, today):
         before = State.load(path)
         if mail.id in before.read:
             continue
         try:
             # The Date header is the sender's: never let it reach before the window the mailbox
             # is read on (the server's own dates).
-            week = max(coach.monday(mail.sent), coach.monday(today - LOOKBACK))
-            report = claude.read(Report, coach.INSTRUCTION, coach.prompt(mail), tools(week))
+            week = max(coach.monday(mail.sent), coach.monday(today - lookback))
+            report = claude.read(Report, instruction, coach.prompt(mail), tools(week))
         except ClaudeUnavailableError as exc:
             logger.warning("Claude: %s: the e-mail waits for the next pass", exc)
             state = _told_by_notification(before, path)
@@ -342,7 +361,7 @@ def run_once(
             state.sessions = before.sessions
             state.problems[mail.id] = (
                 f"{_mail(mail)} : Claude n'a pas pu le lire. Il sera relu à la prochaine passe "
-                "(tant qu'il a moins de 14 jours) ; les e-mails suivants attendent."
+                f"(tant qu'il a moins de {lookback.days} jours) ; les e-mails suivants attendent."
             )
             state.save(path)
             failures.append(f"Claude n'a pas pu lire un e-mail du coach : {exc}.")
@@ -368,7 +387,7 @@ def run_once(
         logger.warning("%s: the rest waits for the next pass", exc)
         failures.append(f"Le planning est injoignable ({exc}).")
     if to_garmin is not None:
-        to_garmin(state, today, lambda: state.save(path))
+        to_garmin(state, today, lambda: state.save(path), tempo)
     if notify is not None:
         notify_problems(state, notify)
         state.save(path)

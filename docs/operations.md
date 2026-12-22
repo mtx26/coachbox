@@ -26,11 +26,12 @@ How-to guides for running coachbox.
    Garmin calendar and the watch.
 
 When coachbox notifies that the integration needs an action, repair it in Home Assistant
-(Settings > Devices & services > Garmin Connect): the next pass sends what waits.
+(Settings > Devices & services > Garmin Connect, which the notification opens): the next pass
+sends what waits, and the notification is cleared.
 
 ## Read everything again
 
-Stop the service and delete the state file. The e-mails of the last 14 days (sent since
+Stop the service and delete the state file. The e-mails of the last `COACHBOX_LOOKBACK_DAYS` (sent since
 `COACHBOX_SINCE` if it is set) are read again, and their sessions get new ids: those Tempo
 already has are duplicates (delete them in Tempo's conversation). The Garmin record goes with
 the state: delete coachbox's workouts in Garmin Connect too, or they will be doubled.

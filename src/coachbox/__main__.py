@@ -1,6 +1,7 @@
-"""coachbox process: one pass every 30 minutes until SIGTERM (``python -m coachbox``), and the
-HTTP server on port 8000 (``coachbox.server``): ``/health``, and the MCP server for each client
-with its own token (Lia, claude.ai through the MCP gate), whose changes run one at a time with
+"""coachbox process: one pass every ``COACHBOX_POLL_INTERVAL`` until SIGTERM
+(``python -m coachbox``), and the HTTP server on ``COACHBOX_PORT`` (``coachbox.server``):
+``/health``, and the MCP server for each client with its own token (``COACHBOX_MCP_CLIENTS``:
+Lia, claude.ai through the MCP gate), whose changes run one at a time with
 the passes. In a pass, Claude reads each new e-mail with the same tools, from a server of its
 own in process; Garmin is brought up to date at its end, through Home Assistant's Garmin
 Connect integration. The problems are notified through Home Assistant when it is configured.
@@ -10,34 +11,56 @@ Configuration: environment variables ``COACHBOX_*`` and Docker secrets mounted i
 """
 
 import logging
+import os
 import signal
 import threading
 from collections.abc import Callable
 from contextlib import ExitStack
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Self
+from typing import Annotated, Any, Self
 from zoneinfo import ZoneInfo
 
 import httpx2
 import uvicorn
 from anthropic import AsyncAnthropic
 from mcp.server.mcpserver import MCPServer
-from pydantic import AwareDatetime, Field, SecretStr, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import (
+    AliasChoices,
+    AwareDatetime,
+    Field,
+    PrivateAttr,
+    SecretStr,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
-from coachbox import garmin
-from coachbox.claude import Claude
+from coachbox import coach, garmin
+from coachbox.claude import Claude, Effort
 from coachbox.coach import CoachDays
 from coachbox.mail import Mailbox
 from coachbox.notify import Notifier
 from coachbox.server import Health, app, build
-from coachbox.service import Outcome, run_once
+from coachbox.service import LOOKBACK, Outcome, run_once
 from coachbox.tempo import Tempo
 
 logger = logging.getLogger("coachbox")
 SECRETS_DIR = Path("/run/secrets")
-INTERVAL = timedelta(minutes=30)
+
+
+Phone = Annotated[str, StringConstraints(pattern=r"^notify\.mobile_app_\w+$")]
+"""A phone's Home Assistant service, created by the Companion App."""
+Client = Annotated[str, StringConstraints(pattern=r"^[a-z0-9_]+$")]
+"""An MCP client's name: its token is the secret ``coachbox_<name>_token``."""
+
+
+def _listed(value: Any) -> Any:
+    """A comma-separated environment variable as a list."""
+    if isinstance(value, str):
+        return [item.strip() for item in value.split(",") if item.strip()]
+    return value
 
 
 class Settings(BaseSettings):
@@ -52,8 +75,19 @@ class Settings(BaseSettings):
     imap_password: SecretStr
     """Docker secret ``coachbox_imap_password`` (an application password)."""
     imap_mailbox: str = "INBOX"
-    sender: str
-    """The coach's address: the ONLY sender whose e-mails are read (exact address)."""
+    imap_port: int = Field(993, gt=0, le=65535)
+    imap_timeout: float = Field(60.0, gt=0)
+    imap_max_bytes: int = Field(1_000_000, gt=0)
+    """Larger e-mails are never downloaded (IMAP ``SMALLER``)."""
+    senders: Annotated[list[str], NoDecode] = Field(
+        min_length=1, validation_alias=AliasChoices("coachbox_senders", "coachbox_sender")
+    )
+    """The coach's addresses, separated by commas: the ONLY senders whose e-mails are read
+    (exact addresses). ``COACHBOX_SENDER``, its former name, is still read."""
+    lookback_days: int = Field(LOOKBACK.days, gt=0)
+    """E-mails searched: those received during the last days."""
+    poll_interval: float = Field(30.0, gt=0)
+    """Minutes between two passes."""
     authserv_id: str
     """authserv-id of the user's receiving server (first word of its ``Authentication-Results``
     header, e.g. ``mx.google.com``): only its verdict is trusted."""
@@ -61,10 +95,19 @@ class Settings(BaseSettings):
     """Tempo's API, e.g. ``http://api:8000``."""
     tempo_token: SecretStr
     """Docker secret ``coachbox_tempo_token``: Tempo's API token."""
+    tempo_timeout: float = Field(60.0, gt=0)
     anthropic_api_key: SecretStr
     """Docker secret ``coachbox_anthropic_api_key``: the key of the Claude API, Lia's (its secret
     ``lia_anthropic_api_key``)."""
     claude_model: str = "claude-sonnet-5-5"
+    claude_effort: Effort = "medium"
+    claude_max_tokens: int = Field(16_000, gt=0)
+    claude_turns: int = Field(20, gt=0)
+    claude_timeout: float = Field(300.0, gt=0)
+    """Seconds at most for one e-mail, its tool calls included."""
+    coach_prompt_file: Path | None = None
+    """Optional: how the coach writes (language, abbreviations, weekly plan table), replacing
+    ``coachbox.coach.COACH`` in Claude's instruction; the rules stay."""
     coach_days: CoachDays = "flexible"
     """How the coach's day of a training reaches Tempo: ``flexible``, a preference (Tempo places
     it in its week); ``fixed``, a constraint (Tempo chooses only its time that day)."""
@@ -72,22 +115,21 @@ class Settings(BaseSettings):
     """Tempo's timezone: the day that is « today » (past sessions are not sent) and the day of
     an e-mail."""
     state_file: Path = Path("/state/state.json")
-    lia_token: SecretStr | None = None
-    """Docker secret ``coachbox_lia_token``, optional: Lia's token for the MCP server."""
-    claude_token: SecretStr | None = None
-    """Docker secret ``coachbox_claude_token``, optional: claude.ai's token for the MCP server,
-    held by the home's MCP gate (infrastructure#10)."""
+    mcp_clients: Annotated[list[Client], NoDecode] = ["lia", "claude"]
+    """The MCP server's clients, separated by commas: each one is served with its own token,
+    the Docker secret ``coachbox_<name>_token`` (or ``COACHBOX_<NAME>_TOKEN``); without it, not
+    served. Here Lia and claude.ai, through the home's MCP gate (infrastructure#10)."""
+    port: int = Field(8000, gt=0, le=65535)
     ha_url: str | None = None
     """Optional, Home Assistant's URL, e.g. ``http://homeassistant:8123``: with
-    ``ha_notify_token``, each problem is notified once through ``ha_notify_service``, and the
+    ``ha_notify_token``, each problem is notified once to ``ha_notify_phones``, and the
     sessions go to Garmin through its Garmin Connect integration, when it is loaded."""
     ha_notify_token: SecretStr | None = None
     """Docker secret ``coachbox_ha_notify_token``, optional: a long-lived access token of Home
     Assistant (a user without administrator rights is enough)."""
-    ha_notify_service: str = Field("notify.notify", pattern=r"^notify\.\w+$")
-    """The Home Assistant service that notifies a problem, ``notify.<service>`` (a phone's
-    ``notify.mobile_app_*``, a notification intermediary...), in the format of the Companion
-    App."""
+    ha_notify_phones: Annotated[list[Phone], NoDecode] = []
+    """The phones notified of each problem: their Home Assistant services
+    ``notify.mobile_app_<device>``, separated by commas. None: nothing is notified."""
     ha_notify_title: str = "coachbox"
     """The title of the notifications."""
     ha_timeout: float = Field(30.0, gt=0)
@@ -103,12 +145,35 @@ class Settings(BaseSettings):
     """Optional, ISO 8601 with its offset: an e-mail sent before (``Date`` header) is never
     read, e.g. the e-mails an earlier reader already imported (docs/configuration.md)."""
 
+    _tokens: dict[str, str] = PrivateAttr(default_factory=dict)
+
+    _lists = field_validator("ha_notify_phones", "senders", "mcp_clients", mode="before")(_listed)
+
     @model_validator(mode="after")
-    def _tokens(self) -> Self:
-        if secret(self.lia_token) and secret(self.lia_token) == secret(self.claude_token):
+    def _read_tokens(self) -> Self:
+        # The clients are named by a setting: their secrets cannot be fields.
+        for name in self.mcp_clients:
+            file = SECRETS_DIR / f"coachbox_{name}_token"
+            value = os.environ.get(f"COACHBOX_{name.upper()}_TOKEN")
+            if value is None and file.is_file():
+                value = file.read_text()
+            if token := (value or "").strip():
+                self._tokens[name] = token
+        if len(set(self._tokens.values())) < len(self._tokens):
             # One token per client: each can be revoked alone.
-            raise ValueError("lia_token and claude_token must differ")
+            raise ValueError("each MCP client needs its own token")
         return self
+
+    @property
+    def tokens(self) -> dict[str, str]:
+        """Each served MCP client's token (stripped), by name."""
+        return self._tokens
+
+    def instruction(self) -> str:
+        """Claude's instruction for the coach's e-mails."""
+        if self.coach_prompt_file is None:
+            return coach.INSTRUCTION
+        return coach.instruction(self.coach_prompt_file.read_text(encoding="utf-8"))
 
 
 def secret(value: SecretStr | None) -> str | None:
@@ -124,12 +189,18 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
         settings.imap_host,
         settings.imap_user,
         settings.imap_password.get_secret_value(),
-        settings.sender,
+        settings.senders,
         settings.authserv_id,
         tz,
         mailbox=settings.imap_mailbox,
+        port=settings.imap_port,
         cutoff=settings.since,
+        timeout=settings.imap_timeout,
+        max_bytes=settings.imap_max_bytes,
     )
+    instruction = settings.instruction()  # a missing file stops coachbox at startup
+    interval = timedelta(minutes=settings.poll_interval)
+    lookback = timedelta(days=settings.lookback_days)
     stop = threading.Event()
     # Also with the server: uvicorn calls these handlers back when it stops on a signal.
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
@@ -139,7 +210,9 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
     headers = {"Authorization": f"Bearer {settings.tempo_token.get_secret_value()}"}
     with ExitStack() as stack:
         http = stack.enter_context(
-            httpx2.Client(base_url=settings.tempo_url, headers=headers, timeout=60.0)
+            httpx2.Client(
+                base_url=settings.tempo_url, headers=headers, timeout=settings.tempo_timeout
+            )
         )
         notify, to_garmin = None, None
         ha_token = secret(settings.ha_notify_token)
@@ -151,9 +224,12 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
                     timeout=settings.ha_timeout,
                 )
             )
-            notify = Notifier(ha, settings.ha_notify_service, settings.ha_notify_title)
+            if settings.ha_notify_phones:
+                notify = Notifier(ha, settings.ha_notify_phones, settings.ha_notify_title)
+            else:
+                logger.info("no phone in COACHBOX_HA_NOTIFY_PHONES: nothing is notified")
             if settings.garmin:
-                to_garmin = garmin.Sync(ha, settings.garmin_timeout)
+                to_garmin = garmin.Sync(ha, settings.garmin_timeout, tz)
 
         def write_now(work: Callable[[Tempo, date], Outcome]) -> Outcome:
             return work(Tempo(http, settings.coach_days), datetime.now(tz).date())
@@ -163,7 +239,14 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
                 return write_now(work)
 
         key = settings.anthropic_api_key.get_secret_value().strip()
-        claude = Claude(lambda: AsyncAnthropic(api_key=key), settings.claude_model)
+        claude = Claude(
+            lambda: AsyncAnthropic(api_key=key),
+            settings.claude_model,
+            effort=settings.claude_effort,
+            max_tokens=settings.claude_max_tokens,
+            turns=settings.claude_turns,
+            read_seconds=settings.claude_timeout,
+        )
 
         def tools(week: date) -> MCPServer:
             # The pass's own tools change at once: the pass already holds the lock.
@@ -182,6 +265,8 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
                         today,
                         notify,
                         to_garmin,
+                        lookback,
+                        instruction,
                     )
                 except Exception as exc:
                     health.failure = f"La passe a échoué ({type(exc).__name__})."
@@ -194,17 +279,15 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
             while not stop.is_set():
                 try:
                     run_pass()
-                except Exception:  # IMAP down, ...: logged, next pass in 30 minutes
+                except Exception:  # IMAP down, ...: logged, next pass after the interval
                     logger.exception("pass failed")
-                stop.wait(INTERVAL.total_seconds())
+                stop.wait(interval.total_seconds())
 
-        clients = {"lia": secret(settings.lia_token), "claude": secret(settings.claude_token)}
-        tokens = {name: token for name, token in clients.items() if token}
-        server = app(build(settings.state_file, write, run_pass), tokens, health, INTERVAL)
+        server = app(build(settings.state_file, write, run_pass), settings.tokens, health, interval)
         passes = threading.Thread(target=loop, name="passes")
         passes.start()
         try:  # uvicorn stops on SIGTERM, then the loop ends its pass
-            uvicorn.run(server, host="0.0.0.0", port=8000, log_level="warning")  # noqa: S104
+            uvicorn.run(server, host="0.0.0.0", port=settings.port, log_level="warning")  # noqa: S104
         finally:
             stop.set()
             passes.join()

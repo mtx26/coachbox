@@ -26,26 +26,42 @@ came from the coach.
 
 ## Notifications
 
-With `COACHBOX_HA_URL` and the secret `coachbox_ha_notify_token` (a long-lived access token of
-Home Assistant), each new problem is sent **once** to the Home Assistant service
-`COACHBOX_HA_NOTIFY_SERVICE`, `notify.notify` by default, in the format of the
-[Companion App](https://companion.home-assistant.io/docs/notifications/notifications-basic/):
+With `COACHBOX_HA_URL`, the secret `coachbox_ha_notify_token` (a long-lived access token of
+Home Assistant) and at least one phone in `COACHBOX_HA_NOTIFY_PHONES`, each new problem is sent
+**once** to each phone, through its Home Assistant service `notify.mobile_app_<device>`, in the
+format of the [Companion App](https://companion.home-assistant.io/docs/notifications/notifications-basic/):
 
 ```http
-POST /api/services/notify/notify
+POST /api/services/notify/mobile_app_<device>
 {"title": "coachbox", "message": "<the reason>",
- "data": {"group": "coach", "tag": "coach", "push": {"interruption-level": "active"}}}
+ "data": {"group": "coach", "tag": "coachbox-<identity>",
+          "push": {"interruption-level": "active"}}}
 ```
 
 - `title`: `COACHBOX_HA_NOTIFY_TITLE`.
-- `group` « coach » groups coachbox's notifications; `tag` « coach » makes a new problem
-  replace the last one shown.
-- `push.interruption-level` « active »: with a sound. coachbox has no rule of its own for the
-  night: point `COACHBOX_HA_NOTIFY_SERVICE` at a notification intermediary for that.
+- `group` « coach »: coachbox's notifications together.
+- `tag`: the problem's identity, `coachbox-` and 16 hexadecimal characters drawn from its id
+  (never the id itself, which may be an e-mail's Message-ID). A new reason for the same problem
+  replaces its notification.
+- `push.interruption-level` « active »: every problem asks for the user's action.
+- `url` and `clickAction` (iOS, Android): only for the Garmin integration needing its owner,
+  its page in Home Assistant (`/config/integrations/integration/garmin_connect`).
+- No `actions`: coachbox would not receive their answer.
+
+coachbox applies no rule of its own: no quiet hours, no level by time of day. They are the
+phone's, or those of whatever device receives the notifications.
+
+When a problem notified is gone, coachbox clears its notification on each phone:
+
+```http
+POST /api/services/notify/mobile_app_<device>
+{"message": "clear_notification", "data": {"tag": "coachbox-<identity>"}}
+```
 
 The problems notified are kept in the state (`notified`): no duplicate, even after a restart. A
-new reason for the same problem is notified again. A notification that fails (Home Assistant
-unreachable) is tried again at the next pass. Without both settings, nothing is notified.
+call that fails (Home Assistant unreachable, one phone refused) is made again at the next pass;
+the other phones still receive it, and the tag keeps a repeat from showing twice. Without a
+phone, nothing is notified and the log says so once at startup.
 
 ## `GET /health`
 
@@ -55,7 +71,7 @@ expects 200.
 | Status | When |
 |---|---|
 | 200 | The last pass went through. |
-| 503 | The last pass failed, or no pass has finished for more than an hour. |
+| 503 | The last pass failed, or no pass has finished for more than twice `COACHBOX_POLL_INTERVAL`. |
 
 Garmin never changes the HTTP status: it only fills the `garmin` field.
 
@@ -91,9 +107,9 @@ Compare `garmin.error_at` with `garmin.synced` to know whether the error is stil
 | Message | Meaning |
 |---|---|
 | « La passe a échoué (<exception>). » | The pass failed, for example the mailbox is unreachable. The traceback is in the log. |
-| « Claude n'a pas pu lire un e-mail du coach : <reason>. » | No valid report for an e-mail. The reason: « accès à l'API Claude refusé (clé) », « crédit ou plafond de l'API Claude épuisé », « limite de l'API Claude atteinte », « API Claude injoignable », « erreur de l'API Claude <status> », « refus de Claude », « réponse hors du schéma », « réponse coupée », « aucune réponse finale », « lecture de plus de 5 minutes ». |
+| « Claude n'a pas pu lire un e-mail du coach : <reason>. » | No valid report for an e-mail. The reason: « accès à l'API Claude refusé (clé) », « crédit ou plafond de l'API Claude épuisé », « limite de l'API Claude atteinte », « API Claude injoignable », « erreur de l'API Claude <status> », « refus de Claude », « réponse hors du schéma », « réponse coupée », « aucune réponse finale », « lecture de plus de 5 minutes » (the duration follows `COACHBOX_CLAUDE_TIMEOUT`). |
 | « Le planning est injoignable (<reason>). » | Tempo did not answer. |
-| « Aucune passe terminée depuis plus d'une heure. » | No pass has finished for more than an hour (twice the interval). |
+| « Aucune passe terminée depuis plus d'une heure. » | No pass has finished for more than twice `COACHBOX_POLL_INTERVAL` (here 30 minutes: the duration follows the setting). |
 
 ## Logs
 
@@ -110,4 +126,7 @@ secret:
   failed (<exception>: <message>)`, `Garmin: removing <id> failed (…)`, `Garmin: Home Assistant
   unavailable (<reason>): nothing sent`, `Garmin: the integration needs its owner in Home
   Assistant (…)`); once, without the integration, `Garmin: Home Assistant has no
-  garmin_connect integration loaded: nothing sent`.
+  garmin_connect integration loaded: nothing sent`; once per cause, `Garmin: where Tempo placed
+  the sessions is unknown (<exception>: <message>): each on its own day` (Tempo refuses the
+  read, before Tempo#42) or `…: Garmin keeps the days it has` (Tempo unreachable, or its answer
+  not understood) ([Garmin](garmin.md#the-day-sent-to-garmin)).

@@ -1,10 +1,10 @@
 # Tempo
 
 coachbox sends each session to Tempo by its API (`POST /v1/operations/create_event` and
-`delete_event`, bearer token), with the source `coach` and a stable external id: the one
-`save_session` gave the session (12 hexadecimal characters), or `<Message-ID>#<number of the
-session in the e-mail>` for a session read by coachbox 0.5. Tempo keeps the planning rules;
-coachbox only chooses what to send.
+`delete_event`, bearer token), and reads where Tempo placed them (`list_activities`), with the
+source `coach` and a stable external id: the one `save_session` gave the session (12
+hexadecimal characters), or `<Message-ID>#<number of the session in the e-mail>` for a session
+read by coachbox 0.5. Tempo keeps the planning rules; coachbox only chooses what to send.
 
 ## The element
 
@@ -50,3 +50,23 @@ still to come, sent again at the next pass. Tempo unavailable: the rest waits fo
 pass, without reading the e-mail again. A refusal (422) is logged with the reason Tempo gives
 and not sent again until the session changes. A session whose day (or, without day, week) is
 past is not sent. A session without day nor week, or a race without day, is not saved.
+
+## Where Tempo placed a session
+
+For [Garmin](garmin.md#the-day-sent-to-garmin), each pass reads where Tempo placed the
+sessions, in one call:
+
+```http
+POST /v1/operations/list_activities
+{"source": "coach", "include_inactive": true}
+```
+
+coachbox reads `result.activities`. For each activity of the source `coach`: its `external_id`,
+then the day of its `planned_start` (a fixed one: its own start), else of the `start` of its
+first session in `sessions` (done or missed: no longer planned). Times with an offset are read
+in `COACHBOX_TIMEZONE`; without one, as Tempo's local time. An activity without either is not
+placed yet.
+
+This needs [Tempo#42](https://github.com/mtx26/Tempo/issues/42): until then, Tempo refuses the
+`source` (422) and coachbox sends Garmin the sessions' own days
+([Garmin](garmin.md#the-day-sent-to-garmin)).

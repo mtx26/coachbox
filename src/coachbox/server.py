@@ -5,14 +5,14 @@ written directly, and a pass now.
 - ``coach_sessions`` reads the sessions (the state) and whether Tempo has them;
 - ``save_session`` saves a structured session (new, or replacing one by its id) and
   ``delete_session`` deletes one: Tempo is brought up to date at once, without preview;
-- ``check_mail`` runs a pass at once (the same pass as every 30 minutes, never two at a time).
+- ``check_mail`` runs a pass at once (the same as the regular passes, never two at a time).
 A call that changed something (a session saved or deleted, what Tempo has) says so in its
 result's ``_meta`` (``lia/changed``). The tools' input schemas fit strict tool use of the
 Claude API (``additionalProperties: false``): the e-mail pass gives the same tools to Claude
 (#6), from its own server, in process, without ``check_mail`` and limited to the coach's
 sessions from the week of the e-mail on (``mail_week``).
-Served at ``/mcp`` with each client's own bearer token (Docker secrets ``coachbox_lia_token``,
-``coachbox_claude_token``).
+Served at ``/mcp`` with each client's own bearer token (Docker secrets ``coachbox_<client>_token``,
+``COACHBOX_MCP_CLIENTS``). ``lia/changed`` is Lia's convention; other clients ignore it.
 
 The same HTTP app serves ``GET /health`` without a token, for the monitoring: whether the last
 pass went through (mailbox, Claude, Tempo), and how Garmin went, which never changes the HTTP
@@ -35,6 +35,7 @@ from mcp.server.mcpserver.tools import Tool
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from coachbox import service
+from coachbox.french import more_than
 from coachbox.garmin import Status
 from coachbox.service import ChangeError, Outcome, State
 from coachbox.session import Session
@@ -91,7 +92,7 @@ def build(
     mail_week: date | None = None,
 ) -> MCPServer:
     """The server over the state in ``state_file``; ``write`` runs one change (under the lock
-    the 30-minute loop shares) and ``run_pass`` one pass, the tool ``check_mail`` (None: no such
+    the regular passes share) and ``run_pass`` one pass, the tool ``check_mail`` (None: no such
     tool, the e-mail pass's own server). ``mail_week``: the e-mail pass's server for an e-mail
     of the week of this Monday, which changes only the coach's sessions from that week on
     (``service._check``); None: a conversation's, with every right."""
@@ -130,8 +131,8 @@ def build(
     if run_pass is not None:
 
         async def check_mail() -> types.CallToolResult:
-            """Relire la boîte e-mail du coach maintenant (sinon toutes les 30 minutes) : les
-            nouvelles séances partent dans le planning."""
+            """Relire la boîte e-mail du coach maintenant (sinon à la prochaine passe régulière) :
+            les nouvelles séances partent dans le planning."""
             before = State.load(state_file)
             await anyio.to_thread.run_sync(run_pass)
             after = State.load(state_file)
@@ -161,7 +162,7 @@ class Health:
 
     def problem(self, every: timedelta) -> str | None:
         if datetime.now(UTC) - self.finished > 2 * every:
-            return "Aucune passe terminée depuis plus d'une heure."
+            return f"Aucune passe terminée depuis {more_than((2 * every).total_seconds())}."
         return self.failure
 
 

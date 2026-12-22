@@ -1,23 +1,25 @@
 """Garmin Connect, through Home Assistant's Garmin Connect integration (owner's decision of
-21/12, #1): each session with its day becomes a Garmin running workout, scheduled on that day in
-the Garmin calendar; Garmin's own calendar sync brings it to the watch. The owner adds their
-Garmin account in Home Assistant, which keeps its tokens and asks for a new login when Garmin
-wants one; coachbox calls the integration's workout services with its Home Assistant token. The
-sending is best effort: it never holds back the session's save nor what Tempo receives.
+21/12, #1): each session with its day becomes a Garmin running workout, scheduled in the Garmin
+calendar on the day Tempo placed it on (the coach's days are preferences); Garmin's own
+calendar sync brings it to the watch. The owner adds their Garmin account in Home Assistant,
+which keeps its tokens and asks for a new login when Garmin wants one; coachbox calls the
+integration's workout services with its Home Assistant token. The sending is best effort: it
+never holds back the session's save nor what Tempo receives.
 
 - ``workout`` maps a structured session (``coachbox.session``, modelled on python-garminconnect's
   typed workouts, whose JSON the integration takes) onto a ``RunningWorkout``; ``day`` is the day
   it is scheduled on.
-- ``Sync`` brings Garmin up to date at the end of each pass: the state keeps each session's
-  workout and calendar entry (``Scheduled``), so a changed session updates its workout in place
-  and moves it, a removed one has its workout deleted, never a duplicate.
+- ``Sync`` brings Garmin up to date at the end of each pass, once it has read where Tempo placed
+  the sessions: the state keeps each session's workout and calendar entry (``Scheduled``), so a
+  changed session updates its workout in place and moves it (Tempo moved it too), a removed one
+  has its workout deleted, never a duplicate.
 """
 
 import itertools
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, tzinfo
 from typing import TYPE_CHECKING, Any
 
 import httpx2
@@ -38,6 +40,7 @@ from garminconnect.workout import (
 from pydantic import BaseModel
 
 from coachbox.session import Session, Step, minutes
+from coachbox.tempo import NotAllowedError, RefusedError, Tempo
 
 if TYPE_CHECKING:
     from coachbox.service import State
@@ -53,6 +56,8 @@ SETUP = (
     "ou intégration non configurée ou non chargée) : Paramètres > Appareils et services > "
     "Garmin Connect. Les séances partent ensuite vers Garmin à la passe suivante."
 )
+SETUP_URL = "/config/integrations/integration/garmin_connect"
+"""Home Assistant's page of the integration, which the notification of ``SETUP`` opens."""
 _RELOGIN = ("re-login required", "Not authenticated")
 """How the integration's error says that Garmin refused its tokens (ha-garmin 0.2.2)."""
 _GONE = "failed: 404"
@@ -78,11 +83,12 @@ _NO_TARGET = {
 }
 
 
-def day(session: Session) -> date | None:
-    """The day the session is scheduled on in Garmin: its own day (a fixed session's date, a
-    flexible one's suggested day). Waits for Tempo#42 to give instead the day Tempo placed a
-    flexible session on. None (a training of a week, without its day): not sent."""
-    return session.day
+def day(session: Session, placed: date | None) -> date | None:
+    """The day the session is scheduled on in Garmin: the day Tempo placed it on (``placed``;
+    a fixed session: its own), else its own day (a flexible one's suggested day), until Tempo
+    places it or can say where (Tempo#42). None (a training of a week, without its day): not
+    sent."""
+    return None if session.day is None else placed or session.day
 
 
 def _targets(step: Step) -> list[PaceTarget | CustomHeartRateTarget]:
@@ -230,22 +236,27 @@ def _reason(exc: Exception) -> str:
 class Sync:
     """Brings Garmin up to date with the sessions at the end of a pass, best effort."""
 
-    def __init__(self, http: httpx2.Client, timeout: float) -> None:
+    def __init__(self, http: httpx2.Client, timeout: float, tz: tzinfo) -> None:
         """``http``: a client with Home Assistant's base URL and the ``Authorization`` header
         (a long-lived access token; the workout services need no administrator). ``timeout``:
-        the seconds a service call may take (``COACHBOX_GARMIN_TIMEOUT``)."""
+        the seconds a service call may take (``COACHBOX_GARMIN_TIMEOUT``). ``tz``: Tempo's
+        timezone (``COACHBOX_TIMEZONE``), that of the days Tempo places the sessions on."""
         self._http = http
         self._timeout = timeout
+        self._tz = tz
         self.status: Status | None = None
         """What ``/health`` says of Garmin; None: no integration loaded, nothing is sent."""
         self._told = False
+        self._unplaced: str | None = None
+        """Why Tempo could not say where it placed the sessions, once logged."""
 
-    def __call__(self, state: "State", today: date, save: Callable[[], None]) -> None:
-        """Send what changed since the last pass (``state.garmin``), saving after each answer.
-        A session whose day is past is left as it is. Without the integration in Home
-        Assistant, nothing is sent (said once in the log). Home Assistant or Garmin
-        unavailable: the rest waits for the next pass. An integration that needs its owner is a
-        problem (``SETUP``, notified once) until a pass goes without it."""
+    def __call__(self, state: "State", today: date, save: Callable[[], None], tempo: Tempo) -> None:
+        """Send what changed since the last pass (``state.garmin``), saving after each answer,
+        each session on the day ``tempo`` placed it on (``day``). A session whose day is past
+        is left as it is. Without the integration in Home Assistant, nothing is sent (said once
+        in the log). Home Assistant or Garmin unavailable: the rest waits for the next pass. An
+        integration that needs its owner is a problem (``SETUP``, notified once) until a pass
+        goes without it."""
         try:
             loaded = self._loaded()
         except Exception as exc:  # network, Home Assistant restarting, token refused
@@ -268,8 +279,9 @@ class Sync:
             return
         self._told = False
         status = self.status = self.status or Status()
+        placed = self._placed(tempo, state)
         try:
-            failures = self._send_all(state, today, save)
+            failures = self._send_all(state, today, save, placed)
         except OwnerNeededError as exc:
             logger.warning("Garmin: the integration needs its owner in Home Assistant (%s)", exc)
             _problem(state, save, SETUP)
@@ -281,17 +293,43 @@ class Sync:
         else:
             status.synced = datetime.now(UTC)
 
-    def _send_all(self, state: "State", today: date, save: Callable[[], None]) -> list[str]:
+    def _placed(self, tempo: Tempo, state: "State") -> dict[str, date]:
+        """Where Tempo placed the sessions (``Tempo.placed``). Tempo refusing the read (before
+        Tempo#42): none, each session on its own day. Tempo unreachable or its answer not
+        understood: the days the sessions have in Garmin, so that none goes back to its own day
+        and forth again; one never scheduled goes on its own day. Said once in the log for each
+        cause, never in ``/health`` nor notified (expected until Tempo#42 is published)."""
+        try:
+            placed = tempo.placed(self._tz)
+        except Exception as exc:
+            refused = isinstance(exc, RefusedError | NotAllowedError)
+            cause = f"{type(exc).__name__}: {exc}"
+            if cause != self._unplaced:
+                then = "each on its own day" if refused else "Garmin keeps the days it has"
+                logger.info(
+                    "Garmin: where Tempo placed the sessions is unknown (%s): %s", cause, then
+                )
+                self._unplaced = cause
+            if refused:
+                return {}
+            return {ref: known.day for ref, known in state.garmin.items() if known.day is not None}
+        self._unplaced = None
+        return placed
+
+    def _send_all(
+        self, state: "State", today: date, save: Callable[[], None], placed: dict[str, date]
+    ) -> list[str]:
         """Remove, then create or change; one session's failure never stops the others.
-        Returns the failures, in French; ``OwnerNeededError``: all would fail."""
+        ``placed``: where Tempo placed the sessions. Returns the failures, in French;
+        ``OwnerNeededError``: all would fail."""
         removed = [
             ref
             for ref in state.garmin
-            if (session := state.sessions.get(ref)) is None or day(session) is None
+            if (session := state.sessions.get(ref)) is None or day(session, placed.get(ref)) is None
         ]
         changed: list[tuple[str, date, dict[str, Any]]] = []
         for ref, session in state.sessions.items():
-            when = day(session)
+            when = day(session, placed.get(ref))
             if when is None or when < today:
                 continue
             built = workout(session).to_dict()
