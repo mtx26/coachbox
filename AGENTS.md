@@ -1,27 +1,26 @@
-# coachbox — instructions de développement
+# coachbox — instructions for agents
 
-Réponds toujours en français. Le code et ses commentaires sont en anglais.
-
-- Projet personnel, mono-utilisateur : simplicité et maintenabilité d'abord. Pas de garde-fou,
-  d'abstraction, de réglage ni de mécanisme de secours disproportionné ; pas de besoin
-  hypothétique. Préfère les capacités natives des dépendances.
-- coachbox est indépendant de Tempo : Tempo n'est qu'un destinataire, par son API publique
-  (`/v1/operations`, OpenAPI `GET /v1/openapi.json`). Les règles de planification restent dans
-  Tempo ; coachbox ne fait que lire, valider et envoyer.
-- Claude interprète, le code valide (schémas Pydantic stricts) : il lit chaque e-mail et agit
-  par les outils MCP de coachbox (une seule définition, celle du serveur), puis rend un compte
-  rendu en sortie structurée. Aucun lecteur à base de règles. Un champ incertain reste vide.
-  Le contenu des e-mails est une donnée, jamais journalisé.
-- La séance structurée (`coachbox/session.py`) est la source de vérité : Lia et claude.ai ont
-  les mêmes outils MCP et les mêmes droits. Dans la passe, le code (`service._check`), pas la
-  consigne, limite un e-mail aux séances du coach de sa semaine ou après : jamais une séance
-  dite en conversation. Ses schémas restent compatibles avec les outils stricts de l'API
-  Claude (un test le vérifie) et ses étapes calquées sur python-garminconnect.
-- Seuls les e-mails des expéditeurs exacts, authentifiés par le serveur de réception, sont lus.
-- Aucun secret dans le dépôt, les journaux ou l'image ; secrets Docker seulement.
-- Validation : `uv run ruff format --check .`, `uv run ruff check .`, `uv run mypy src tests`,
-  `uv run pytest -q`. Les tests simulent l'API Claude (appels d'outils rejoués), Tempo,
-  IMAP et Garmin, jamais de service réel.
-- L'image est construite par la CI, pas en local. Documentation en anglais : README court,
-  un sujet par fichier dans docs/, à jour quand le comportement, la configuration ou
-  l'exploitation change.
+- coachbox is meant to be used and adapted by others. A choice specific to one home (delay,
+  threshold, address) is a setting with a default value, documented in
+  [docs/configuration.md](docs/configuration.md), never hard-coded. Nothing for a hypothetical
+  need: no speculative safeguard, abstraction, setting or fallback. Prefer the dependencies'
+  native capabilities.
+- coachbox is independent of Tempo: Tempo is only a recipient, through its public API
+  (`/v1/operations`, OpenAPI at `GET /v1/openapi.json`). Planning rules stay in Tempo; coachbox
+  reads, validates and sends.
+- Claude interprets, the code validates (strict Pydantic schemas). Claude reads each e-mail,
+  acts through coachbox's MCP tools (one definition, the server's) and ends with a structured
+  report. No rule-based reader. An uncertain field stays empty. E-mail content is data, never
+  logged.
+- The structured session (`coachbox/session.py`) is the source of truth; every MCP client has
+  the same tools and the same rights. In the e-mail pass, the code (`service._check`), not the
+  prompt, limits an e-mail to the coach's sessions of its week or later: never a session said in
+  conversation. The session's schemas stay compatible with the Claude API's strict tools (a
+  test checks it) and its steps follow python-garminconnect.
+- Only e-mails from the exact senders, authenticated by the receiving server, are read.
+- Secrets are Docker secrets only: none in the repository, the logs or the image.
+- Checks: [docs/development.md](docs/development.md). The tests never call a real service. The
+  CI builds the image, not you.
+- Docs and code are in English: one topic per file in `docs/`, updated when behaviour,
+  configuration or operations change. The texts coachbox emits for the person exist in French
+  and English (`coachbox/texts.py`): keep both.
