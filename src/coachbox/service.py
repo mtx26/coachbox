@@ -9,9 +9,9 @@ The state (a JSON file in the service's volume) keeps:
   the next pass, in arrival order (a correction is never read before what it corrects), what
   their reading changed undone;
 - ``sessions``: the structured sessions (``coachbox.session``), by external id: those the
-  coach's e-mails now describe and those saved in conversation (a generated id; coachbox 0.5
-  gave ``<Message-ID>#<number in the e-mail>``); a correction keeps the id, a cancellation
-  removes it;
+  coach's e-mails now describe and those saved in conversation (a random id) or by an
+  e-mail (``mail_ref``; coachbox 0.5 gave ``<Message-ID>#<number in the e-mail>``); a
+  correction keeps the id, a cancellation removes it;
 - ``said``: the sessions said in conversation (created there, or a coach's session saved
   there), which an e-mail never changes; the others come from the coach's e-mails;
 - ``sent``: per external id, the last element sent to Tempo and whether Tempo has it;
@@ -36,6 +36,7 @@ with a day never starts before the end of the sessions of its week on earlier da
 has (``after``).
 """
 
+import hashlib
 import logging
 import uuid
 from collections.abc import Callable
@@ -217,6 +218,16 @@ class Outcome(BaseModel):
     saved or deleted, whatever Tempo did with it, or what Tempo was sent."""
 
 
+def mail_ref(mail_id: str, session: Session, number: int) -> str:
+    """The id of a new session of an e-mail, the ``number``-th it gives that day (or week): the
+    same each time the e-mail is read, so that Tempo finds the element it already has, even
+    once the state is lost. By day, not by place in the e-mail: a session left out of a
+    reading does not shift the others."""
+    week = None if session.week is None else coach.monday(session.week)
+    when = f"week {week}" if session.day is None else str(session.day)
+    return hashlib.sha256(f"{mail_id}\n{when}\n{number}".encode()).hexdigest()[:12]
+
+
 def save(
     path: Path,
     tempo: Tempo,
@@ -224,18 +235,22 @@ def save(
     session: Session,
     ref: str | None = None,
     mail_week: date | None = None,
+    new_ref: str | None = None,
 ) -> Outcome:
     """Save ``session`` (new, or replacing the session ``ref`` whole) and send it to Tempo at
     once, without preview (owner's decision of 21/12, #5). Raises ``ChangeError`` for a
     session the change may not touch (``_check``) or whose new day (or week) is past: it
     would never reach the planning. Saved in conversation (``mail_week`` None), the session becomes
-    the person's (``said``), even a coach's: the coach's next e-mail cannot undo their edit."""
+    the person's (``said``), even a coach's: the coach's next e-mail cannot undo their edit.
+    ``new_ref``: the id of a new session (``mail_ref``), else random."""
     state = State.load(path)
+    if ref is None and new_ref in state.sessions:  # saved by a reading a hard stop cut
+        ref = new_ref
     if ref is not None:
         _check(state, ref, mail_week, today)
     if past(session, today):
         raise ChangeError(texts.PAST())
-    ref = ref or uuid.uuid4().hex[:12]
+    ref = ref or new_ref or uuid.uuid4().hex[:12]
     changed = state.sessions.get(ref) != session or (mail_week is None and ref not in state.said)
     state.sessions[ref] = session
     if mail_week is None:
@@ -336,7 +351,7 @@ def notify_problems(state: State, notify: Notify) -> None:
 def run_once(
     mailbox: Mailbox,
     claude: Claude,
-    tools: Callable[[date], MCPServer],
+    tools: Callable[[date, str], MCPServer],
     tempo: Tempo,
     path: Path,
     today: date,
@@ -351,9 +366,9 @@ def run_once(
     ``to_garmin`` (if given; it reads where Tempo placed the sessions; its outcome is its own
     ``status``), then notify the new problems with ``notify`` (if given), then link the runs
     of Garmin to the sessions with ``runs`` (if given; shown only). ``tools`` gives the pass's
-    MCP server for an e-mail of the week of a Monday: it changes only the coach's sessions
-    from that week on (``_check``). Returns what kept the pass from going through (for
-    ``/health``), None when nothing did; a mailbox failure raises."""
+    MCP server for an e-mail, by the Monday of its week (it changes only the coach's sessions
+    from that week on, ``_check``) and its id (``mail_ref``). Returns what kept the pass from
+    going through (for ``/health``), None when nothing did; a mailbox failure raises."""
     failures: list[str] = []
     mails = mailbox.fetch(today - lookback, today)
     for mail in mails:
@@ -364,13 +379,12 @@ def run_once(
             # The Date header is the sender's: never let it reach before the window the mailbox
             # is read on (the server's own dates).
             week = max(coach.monday(mail.sent), coach.monday(today - lookback))
-            report = claude.read(Report, instruction, coach.prompt(mail), tools(week))
+            report = claude.read(Report, instruction, coach.prompt(mail), tools(week, mail.id))
         except ClaudeUnavailableError as exc:
             logger.warning("Claude: %s: the e-mail waits for the next pass", exc)
             state = _told_by_notification(before, path)
-            # All or nothing: read again, the e-mail gives its sessions again, and Claude cannot
-            # know the random ids its calls gave them. The delivery at the end of the pass
-            # takes back from Tempo what they sent.
+            # All or nothing: the delivery at the end of the pass takes back from Tempo what
+            # its calls sent.
             state.sessions = before.sessions
             state.problems[mail.id] = texts.UNREAD(mail=_mail(mail), days=lookback.days)
             state.save(path)

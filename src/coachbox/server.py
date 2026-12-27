@@ -22,6 +22,7 @@ status (best effort).
 
 import hmac
 import json
+from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -105,13 +106,16 @@ def build(
     write: Write,
     run_pass: Pass | None = None,
     mail_week: date | None = None,
+    mail_id: str | None = None,
 ) -> MCPServer:
     """The server over the state in ``state_file``; ``write`` runs one change (under the lock
     the regular passes share) and ``run_pass`` one pass under that lock, the tool
     ``check_mail`` (None: no such tool, the e-mail pass's own server). ``mail_week``: the
     e-mail pass's server for an e-mail of the week of this Monday, which changes only the
     coach's sessions from that week on (``service._check``); None: a conversation's, with
-    every right."""
+    every right. ``mail_id``: that e-mail's id, which gives its new sessions theirs
+    (``service.mail_ref``)."""
+    numbers: Counter[str] = Counter()
 
     def coach_sessions() -> dict[str, Any]:
         """Les séances : id, origine (origin : coach pour un e-mail du coach, conversation pour
@@ -134,7 +138,12 @@ def build(
         réponse du planning (tempo), ce qu'il a reçu (sent) et le problème éventuel."""
 
         def work(tempo: Tempo, today: date) -> Outcome:
-            return service.save(state_file, tempo, today, session, id, mail_week)
+            new_id = None
+            if id is None and mail_id is not None:
+                first = service.mail_ref(mail_id, session, 1)
+                numbers[first] += 1
+                new_id = service.mail_ref(mail_id, session, numbers[first])
+            return service.save(state_file, tempo, today, session, id, mail_week, new_id)
 
         return await _change(write, work)
 

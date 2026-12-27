@@ -261,9 +261,9 @@ def main() -> None:  # pragma: no cover - process loop, the pass is tested
             read_seconds=settings.claude_timeout,
         )
 
-        def tools(week: date) -> MCPServer:
+        def tools(week: date, mail_id: str) -> MCPServer:
             # The pass's own tools change at once: the pass already holds the lock.
-            return build(settings.state_file, write_now, mail_week=week)
+            return build(settings.state_file, write_now, mail_week=week, mail_id=mail_id)
 
         def run_pass() -> tuple[State, State]:
             with lock:
