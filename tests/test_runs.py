@@ -255,7 +255,7 @@ def test_a_pass_links_the_runs_at_its_end(box: Box) -> None:
         def fetch(self, since: date, today: date) -> list[Mail]:
             return []
 
-    def tools(week: date) -> MCPServer:
+    def tools(week: date, mail_id: str) -> MCPServer:
         raise AssertionError("no e-mail")
 
     def planning(request: httpx2.Request) -> httpx2.Response:

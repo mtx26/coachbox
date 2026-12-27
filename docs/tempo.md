@@ -3,7 +3,7 @@
 coachbox sends each session to Tempo by its API (`POST /v1/operations/create_event` and
 `delete_event`, bearer token), and reads where Tempo placed them (`list_activities`), with the
 source `coach` and a stable external id: the one `save_session` gave the session (12
-hexadecimal characters), or `<Message-ID>#<number of the session in the e-mail>` for a session
+hexadecimal characters: [how it is chosen](how-it-works.md#session-ids)), or `<Message-ID>#<number of the session in the e-mail>` for a session
 read by coachbox 0.5. Tempo keeps the planning rules; coachbox only chooses what to send.
 
 ## The element

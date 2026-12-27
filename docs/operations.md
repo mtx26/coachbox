@@ -32,9 +32,17 @@ sends what waits, and the notification is cleared.
 ## Read everything again
 
 Stop the service and delete the state file. The e-mails of the last `COACHBOX_LOOKBACK_DAYS` (sent since
-`COACHBOX_SINCE` if it is set) are read again, and their sessions get new ids: those Tempo
-already has are duplicates (delete them in Tempo's conversation). The Garmin record goes with
-the state: delete coachbox's workouts in Garmin Connect too, or they will be doubled.
+`COACHBOX_SINCE` if it is set) are read again, and their sessions get the same ids
+([Session ids](how-it-works.md#session-ids)): Tempo updates those it already has. Three cases
+still need a correction by hand, in Tempo's conversation:
+
+- a session first read by coachbox 0.14.1 or earlier had another id: it is doubled;
+- a session whose first e-mail is too old to be read again, or was moved from a day now past, is
+  doubled when a later e-mail gives it again;
+- what was said to coachbox in conversation is lost: its new sessions stay in Tempo only, and a
+  coach's session it changed or deleted comes back as the coach wrote it.
+
+The Garmin record goes with the state: delete coachbox's workouts in Garmin Connect too, or they will be doubled.
 
 ## Roll back
 

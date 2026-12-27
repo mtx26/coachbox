@@ -20,7 +20,7 @@ sequenceDiagram
     P->>M: fetch(today - lookback, today)
     M-->>P: the coach's authenticated e-mails, oldest first
     loop each e-mail not in read
-        P->>C: read(Report, instruction, prompt(mail), tools(week))
+        P->>C: read(Report, instruction, prompt(mail), tools(week, mail_id))
         loop each tool call, until the final answer (at most COACHBOX_CLAUDE_TURNS model calls)
             alt read the sessions
                 C->>T: coach_sessions()

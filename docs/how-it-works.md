@@ -87,15 +87,22 @@ than `COACHBOX_CLAUDE_TIMEOUT` or more than `COACHBOX_CLAUDE_TURNS` calls to the
 
 The reading is **all or nothing**: what its calls did is undone. The sessions go back to their
 state before the e-mail and, at the end of the pass, Tempo removes what was just created and
-gets back what was changed or deleted. Read again, the e-mail gives its sessions again, and
-Claude does not know the random ids given during the failed reading.
+gets back what was changed or deleted.
 
 Only a hard stop of the service during a reading (for example beyond Docker's stop timeout)
-keeps what was done: read again, the e-mail may double these sessions (delete them with
-`delete_session`).
+keeps what was done: read again, the e-mail replaces these sessions.
 
 An e-mail that always fails blocks the queue until it leaves the 14-day window; each new try
 is billed when the API answers. The following ones are then read.
+
+## Session ids
+
+A session said in conversation gets a random id. A new session of an e-mail gets an id computed
+from the e-mail's `Message-ID`, the session's day (else its week) and its number among the new
+sessions the e-mail gives that day. The same e-mail read again thus gives the same ids, even
+once the state is lost: Tempo updates the elements it already has, and keeps those the user
+moved or cancelled ([Tempo](tempo.md#changes)). A correction then finds the sessions it
+corrects, as long as the e-mail that first gave them is still read.
 
 ## State
 

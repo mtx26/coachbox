@@ -125,9 +125,9 @@ class Box:
         with self.http() as http:
             tempo = Tempo(http, self.days)
 
-            def tools(week: date) -> MCPServer:
+            def tools(week: date, mail_id: str) -> MCPServer:
                 # As in the process: the pass's own tools change at once (it holds the lock).
-                return build(self.path, lambda work: work(tempo, TODAY), mail_week=week)
+                return build(self.path, lambda work: work(tempo, TODAY), None, week, mail_id)
 
             claude = Claude(self.claude.client, "claude-sonnet-5-5")
             self.failure = run_once(
@@ -311,7 +311,7 @@ def test_the_mailbox_window_and_the_instruction_are_settings(
         run_once(
             box,
             claude,
-            lambda week: build(box.path, lambda work: work(tempo, TODAY), mail_week=week),
+            lambda *mail: build(box.path, lambda work: work(tempo, TODAY), None, *mail),
             tempo,
             box.path,
             TODAY,
@@ -344,8 +344,7 @@ def in_tempo(box: Box) -> set[str]:
 def test_without_a_usable_answer_the_e_mail_is_undone_and_waits(
     box: Box, unusable: httpx2.Response, reason: str
 ) -> None:
-    """All or nothing: read again, the e-mail gives its sessions again without their new ids
-    (they were random), so what its failed reading did must not stay."""
+    """All or nothing: what a failed reading did must not stay."""
     box.receive("m1", calls(saving(session("Footing", "2026-11-24"))), unusable, subject="S48")
     box.receive("m2")
     first = box.run()
@@ -409,6 +408,58 @@ def test_a_failed_reading_gives_tempo_back_what_it_changed_or_deleted(box: Box) 
     state = State.load(box.path)
     assert (state.sessions, state.sent) == (before.sessions, before.sent)
     assert in_tempo(box) == {footing, intervals}
+
+
+def test_an_e_mail_read_again_without_the_state_finds_its_sessions_in_tempo(box: Box) -> None:
+    """The state lost, the plan and its correction are read again: Tempo receives the external
+    ids it already has, so it updates its elements (or keeps those the user moved or cancelled)
+    and nothing is doubled."""
+    easy = saving(session("Footing", "2026-11-24"))
+    track = saving(session("Piste", "2026-11-26"))
+    gym = saving(session("Renforcement", "2026-11-26"))  # a second session that day
+    hills = saving(session("Côtes", None, week="2026-11-25"))
+    box.receive("m1", calls(easy, track, gym, hills), report())
+    box.run()
+    first = box.ids()
+    assert len(set(first.values())) == 4
+    correction = (
+        calls(
+            saving(session("Piste", "2026-11-27"), first["Piste"]),
+            call("delete_session", id=first["Côtes"]),
+            saving(session("Sortie", "2026-11-26")),  # the day of sessions of the first e-mail
+        ),
+        report(),
+    )
+    box.receive("m2", *correction)
+    box.run()
+    ids, planned = box.ids(), in_tempo(box)
+    assert ids["Piste"] == first["Piste"] and planned == set(ids.values()) and len(planned) == 4
+
+    box.path.unlink()
+    # Claude leaves out the first session, as it may once its day is past, and gives another
+    # date of the same week.
+    hills = saving(session("Côtes", None, week="2026-11-23"))
+    box.claude.answers += [calls(track, gym, hills), report(), *correction]
+    box.run()
+    assert box.ids() == {title: ref for title, ref in ids.items() if title != "Footing"}
+    assert in_tempo(box) == planned
+
+
+def test_an_e_mail_read_again_after_a_hard_stop_keeps_what_the_person_said(box: Box) -> None:
+    """Stopped during a reading, coachbox keeps what was saved without the e-mail being read:
+    read again, its session is replaced, unless the person changed it meanwhile."""
+    plan = calls(saving(session("Footing", "2026-11-24")), saving(session("Côtes", "2026-11-25")))
+    box.receive("m1", plan, report())
+    box.run()
+    ids = box.ids()
+    box.tell(session("Footing", "2026-11-26"), ids["Footing"])
+    state = State.load(box.path)
+    state.read = []
+    state.save(box.path)
+    box.claude.answers += [plan, report()]
+    assert box.run() == []
+    assert refusals(box, 3) == [SAID]
+    assert State.load(box.path).sessions == state.sessions
 
 
 def test_without_tempo_the_sessions_wait_and_claude_is_not_asked_again(box: Box) -> None:
