@@ -13,7 +13,9 @@ uv run mypy src tests
 uv run pytest -q
 ```
 
-The CI runs the same checks on every push and pull request. The tests call no real service:
+The CI runs the same checks on every push and pull request. On a pull request it also builds the
+image, without publishing it, and loads every module there: a dependency declared only for
+development is missing in the image. The tests call no real service:
 
 - the Claude API is simulated: `tests/fake_claude.py` replays tool calls and answers through
   `httpx2.MockTransport`;
